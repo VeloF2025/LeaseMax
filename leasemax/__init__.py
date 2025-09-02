@@ -1,0 +1,1 @@
+# LeaseMax Django Application

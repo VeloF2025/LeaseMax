@@ -1,0 +1,19 @@
+{
+  "permissions": {
+    "allow": [
+      "Bash(powershell:*)",
+      "Bash(make:*)",
+      "Bash(\"C:\\Program Files\\Docker\\Docker\\resources\\bin\\docker-compose.exe\" --version)",
+      "Bash(\"C:\\Program Files\\Docker\\Docker\\resources\\bin\\docker-compose.exe\" --profile full up --build -d)",
+      "Bash(taskkill:*)",
+      "Bash(git clone:*)",
+      "Bash(cp:*)",
+      "Bash(rm:*)",
+      "Bash(git config:*)",
+      "Bash(git restore:*)",
+      "Bash(git show:*)",
+      "Bash(cat:*)"
+    ],
+    "deny": []
+  }
+}
