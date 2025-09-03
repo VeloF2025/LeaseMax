@@ -47,6 +47,7 @@ LOCAL_APPS = [
     'apps.crm',
     'apps.properties',
     'apps.leases',
+    'apps.maintenance',  # Added by Claude
     'apps.deals',
     'apps.documents',
     'apps.migration',
@@ -54,6 +55,7 @@ LOCAL_APPS = [
     'apps.fieldservice',
     'apps.analytics',
     'apps.communications',
+    'apps.financial',  # Added by Claude for Financial Management
 ]
 
 INSTALLED_APPS = DJANGO_APPS + THIRD_PARTY_APPS + LOCAL_APPS

@@ -23,6 +23,7 @@ urlpatterns = [
     path(f'{API_V1}users/', include('apps.users.urls')),
     path(f'{API_V1}tenants/', include('apps.tenants.urls')),
     path(f'{API_V1}crm/', include('apps.crm.urls')),
+    # path(f'{API_V1}financial/', include('apps.financial.urls')),  # Temporarily commented out for migration
 ]
 
 if settings.DEBUG:
