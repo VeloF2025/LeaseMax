@@ -1,0 +1,1 @@
+# 🟢 WORKING: vendors app initialization

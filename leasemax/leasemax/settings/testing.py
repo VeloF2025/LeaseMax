@@ -8,7 +8,7 @@ DEBUG = False
 # Use SQLite for faster tests
 DATABASES = {
     'default': {
-        'ENGINE': 'django.contrib.gis.db.backends.spatialite',
+        'ENGINE': 'django.db.backends.sqlite3',
         'NAME': ':memory:',
         'TEST': {
             'NAME': ':memory:',

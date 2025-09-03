@@ -1,0 +1,1 @@
+# 🟢 WORKING: deals app initialization

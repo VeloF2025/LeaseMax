@@ -19,12 +19,12 @@ CACHES = {
 }
 
 # Development middleware
-MIDDLEWARE += [
-    'debug_toolbar.middleware.DebugToolbarMiddleware',
-]
+# MIDDLEWARE += [
+#     'debug_toolbar.middleware.DebugToolbarMiddleware',
+# ]
 
-# Debug Toolbar
-INSTALLED_APPS += ['debug_toolbar']
+# Debug Toolbar - commented out until installed
+# INSTALLED_APPS += ['debug_toolbar']
 INTERNAL_IPS = ['127.0.0.1', 'localhost']
 
 # Development logging

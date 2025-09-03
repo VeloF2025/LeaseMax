@@ -1,19 +1,28 @@
 {
   "permissions": {
     "allow": [
-      "Bash(powershell:*)",
-      "Bash(make:*)",
-      "Bash(\"C:\\Program Files\\Docker\\Docker\\resources\\bin\\docker-compose.exe\" --version)",
-      "Bash(\"C:\\Program Files\\Docker\\Docker\\resources\\bin\\docker-compose.exe\" --profile full up --build -d)",
-      "Bash(taskkill:*)",
-      "Bash(git clone:*)",
-      "Bash(cp:*)",
-      "Bash(rm:*)",
-      "Bash(git config:*)",
-      "Bash(git restore:*)",
-      "Bash(git show:*)",
-      "Bash(cat:*)"
+      "Bash(for app in users crm)",
+      "Bash(do echo \"=== $app/urls.py ===\")",
+      "Bash(python manage.py makemigrations:*)",
+      "Bash(python manage.py:*)",
+      "Bash(pip install:*)",
+      "Bash(pytest:*)",
+      "Bash(python -m pytest --version)",
+      "Bash(python -m pytest --collect-only)",
+      "Bash(python -m pytest test_basic.py --collect-only)",
+      "Bash(python -m pytest test_basic.py -v)",
+      "Bash(python -m pytest test_basic.py -v --create-db)",
+      "Bash(python test:*)",
+      "Bash(python -m pytest tests/phase1/unit/test_tenant_models.py -v)",
+      "Bash(python -m pytest test_authentication.py -v)",
+      "Bash(python -m pytest --tb=short -v)",
+      "Bash(python -m pytest --collect-only -q)",
+      "Bash(python:*)",
+      "Bash(dir:*)",
+      "Bash(cd:*)",
+      "Bash(git add:*)"
     ],
-    "deny": []
+    "deny": [],
+    "ask": []
   }
 }

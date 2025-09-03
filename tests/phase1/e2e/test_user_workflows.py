@@ -211,7 +211,7 @@ class TestCompleteUserWorkflows(StaticLiveServerTestCase):
             # Wait for lead to appear (should be within 5 minutes)
             expect(crm_page.locator('.lead-card')).to_have_count_greater_than(0)
             
-            lead_card = crm_page.locator(f'.lead-card:has-text(\"{lead_data[\"name\"]}\")')
+            lead_card = crm_page.locator(f'.lead-card:has-text("{lead_data["name"]}")')
             expect(lead_card).to_be_visible()
             
             # Verify lead data is correct
