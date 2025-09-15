@@ -1,0 +1,216 @@
+# LeaseMax Docker Ignore File
+# Optimize Docker build context by excluding unnecessary files
+
+# Git
+.git
+.gitignore
+.gitattributes
+.gitmodules
+
+# Environment files (will be mounted separately)
+.env
+.env.*
+!.env.example
+
+# Python
+__pycache__
+*.pyc
+*.pyo
+*.pyd
+.Python
+pip-log.txt
+pip-delete-this-directory.txt
+.tox
+.coverage
+.coverage.*
+.cache
+.pytest_cache
+nosetests.xml
+coverage.xml
+*.cover
+*.log
+.coverage
+.pytest_cache/
+
+# Django
+*.log
+local_settings.py
+db.sqlite3
+media/
+
+# Development
+.vscode/
+.idea/
+*.swp
+*.swo
+*~
+
+# Node.js
+node_modules/
+npm-debug.log*
+yarn-debug.log*
+yarn-error.log*
+
+# Documentation
+docs/
+*.md
+!README.md
+
+# Testing
+.tox/
+.coverage
+htmlcov/
+.pytest_cache/
+test-reports/
+
+# Deployment
+deploy/logs/
+backup/
+*.dump
+*.tar.gz
+
+# IDE
+.vscode/
+.idea/
+*.sublime-*
+.atom/
+
+# OS
+.DS_Store
+.DS_Store?
+._*
+.Spotlight-V100
+.Trashes
+ehthumbs.db
+Thumbs.db
+
+# Temporary files
+*.tmp
+*.temp
+*~
+
+# Log files
+logs/
+*.log
+
+# Build artifacts
+build/
+dist/
+*.egg-info/
+
+# Static files (will be collected in container)
+staticfiles/
+static_collected/
+
+# Development database
+*.db
+*.sqlite3
+
+# Backup files
+*.bak
+*.backup
+
+# Compression files
+*.zip
+*.tar
+*.gz
+
+# Editor files
+*.vim
+*.swp
+
+# Package files
+*.deb
+*.rpm
+
+# Secrets and credentials
+secrets/
+credentials/
+certs/
+ssl/
+
+# Development tools
+.pre-commit-config.yaml
+.flake8
+.isort.cfg
+pytest.ini
+tox.ini
+
+# CI/CD (keep some for build info)
+.github/
+.gitlab-ci.yml
+.travis.yml
+Jenkinsfile
+azure-pipelines.yml
+
+# Docker files (keep main ones)
+.dockerignore
+docker-compose.override.yml
+docker-compose.local.yml
+
+# Vagrant
+.vagrant/
+Vagrantfile
+
+# Terraform
+*.tfstate
+*.tfstate.backup
+.terraform/
+
+# Local configuration
+local_settings/
+local_config/
+
+# Monitoring
+.nyc_output/
+
+# Dependency directories
+jspm_packages/
+
+# Optional npm cache directory
+.npm
+
+# Optional eslint cache
+.eslintcache
+
+# Microbundle cache
+.rpt2_cache/
+.rts2_cache_cjs/
+.rts2_cache_es/
+.rts2_cache_umd/
+
+# Optional REPL history
+.node_repl_history
+
+# Output of 'npm pack'
+*.tgz
+
+# Yarn Integrity file
+.yarn-integrity
+
+# parcel-bundler cache (https://parceljs.org/)
+.cache
+.parcel-cache
+
+# next.js build output
+.next
+
+# nuxt.js build output
+.nuxt
+
+# vuepress build output
+.vuepress/dist
+
+# Serverless directories
+.serverless
+
+# FuseBox cache
+.fusebox/
+
+# DynamoDB Local files
+.dynamodb/
+
+# Large files
+*.iso
+*.img
+*.dmg

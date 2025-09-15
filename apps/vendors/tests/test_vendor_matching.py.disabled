@@ -1,0 +1,802 @@
+"""
+Comprehensive Vendor Matching Tests for LeaseMax Phase 4
+Tests intelligent vendor matching algorithms, territory-based assignment, and scoring logic.
+"""
+
+import pytest
+from decimal import Decimal
+from datetime import date, timedelta
+from django.test import TestCase
+try:
+    from django.contrib.gis.geos import Point, Polygon
+except ImportError:
+    # Mock Point and Polygon for environments without GDAL
+    import pytest
+    pytest.skip("GDAL not available, skipping GIS-dependent tests", allow_module_level=True)
+from django.contrib.auth import get_user_model
+from rest_framework.test import APITestCase, APIClient
+from rest_framework import status
+from django.urls import reverse
+from unittest.mock import patch, Mock
+
+from apps.vendors.models import (
+    VendorProfile, VendorServiceCatalog, VendorPerformanceMetrics,
+    VendorTerritory, VendorAvailability, VendorCertification
+)
+from apps.vendors.services import VendorMatchingService
+from apps.maintenance.models import WorkOrder, MaintenanceRequest, MaintenanceCategory
+from apps.properties.models import Property, Unit
+from apps.tenants.models import Tenant
+
+User = get_user_model()
+
+
+class VendorMatchingAlgorithmTestCase(TestCase):
+    """Test case for vendor matching algorithm logic."""
+    
+    def setUp(self):
+        """Set up test data for vendor matching tests."""
+        self.tenant = Tenant.objects.create(
+            name="Test Property Management",
+            slug="test-pm",
+            domain="testpm.localhost"
+        )
+        
+        self.admin_user = User.objects.create_user(
+            email="admin@testpm.com",
+            password="testpass123",
+            tenant=self.tenant,
+            role="ADMIN"
+        )
+        
+        # Create property and unit
+        self.property = Property.objects.create(
+            tenant=self.tenant,
+            name="Test Building",
+            property_type="apartment",
+            status="active",
+            street_address="123 Main St",
+            city="New York",
+            state="NY",
+            zip_code="10001",
+            latitude=Decimal('40.7128'),
+            longitude=Decimal('-74.0060')
+        )
+        
+        self.unit = Unit.objects.create(
+            property_ref=self.property,
+            unit_number="101",
+            unit_type="1br1ba",
+            status="occupied"
+        )
+        
+        # Create maintenance category
+        self.plumbing_category = MaintenanceCategory.objects.create(
+            tenant=self.tenant,
+            name="Plumbing",
+            description="Plumbing services",
+            tenant_accessible=True
+        )
+        
+        # Create vendor profiles with different characteristics
+        self.vendor_excellent = VendorProfile.objects.create(
+            tenant=self.tenant,
+            vendor_code="VEND001",
+            business_name="Excellent Plumbing Co",
+            primary_contact_name="John Excellence",
+            primary_phone="555-0100",
+            primary_email="john@excellent.com",
+            business_address_line1="100 Excellence St",
+            business_city="New York",
+            business_state="NY",
+            business_zip_code="10001",
+            is_active=True,
+            is_verified=True,
+            is_preferred=True
+        )
+        
+        self.vendor_good = VendorProfile.objects.create(
+            tenant=self.tenant,
+            vendor_code="VEND002",
+            business_name="Good Repair Services",
+            primary_contact_name="Jane Good",
+            primary_phone="555-0200",
+            primary_email="jane@good.com",
+            business_address_line1="200 Good Ave",
+            business_city="New York",
+            business_state="NY",
+            business_zip_code="10002",
+            is_active=True,
+            is_verified=True,
+            is_preferred=False
+        )
+        
+        self.vendor_average = VendorProfile.objects.create(
+            tenant=self.tenant,
+            vendor_code="VEND003",
+            business_name="Average Fix LLC",
+            primary_contact_name="Bob Average",
+            primary_phone="555-0300",
+            primary_email="bob@average.com",
+            business_address_line1="300 Average Rd",
+            business_city="Brooklyn",
+            business_state="NY",
+            business_zip_code="11201",
+            is_active=True,
+            is_verified=True,
+            is_preferred=False
+        )
+        
+        self.vendor_inactive = VendorProfile.objects.create(
+            tenant=self.tenant,
+            business_name="Inactive Services",
+            primary_contact_name="Inactive User",
+            primary_phone="555-0400",
+            primary_email="inactive@services.com",
+            business_address_line1="400 Inactive St",
+            business_city="New York",
+            business_state="NY",
+            business_zip_code="10004",
+            is_active=False  # Inactive vendor
+        )
+        
+        # Create service catalogs
+        self.service_excellent = VendorServiceCatalog.objects.create(
+            tenant=self.tenant,
+            vendor=self.vendor_excellent,
+            service_name="Emergency Plumbing Repair",
+            description="24/7 emergency plumbing services",
+            primary_category="plumbing",
+            pricing_model="hourly",
+            base_rate=Decimal('125.00'),
+            emergency_rate=Decimal('175.00'),
+            is_available=True,
+            is_emergency_service=True,
+            minimum_notice_hours=1,
+            service_radius_miles=25
+        )
+        
+        self.service_good = VendorServiceCatalog.objects.create(
+            tenant=self.tenant,
+            vendor=self.vendor_good,
+            service_name="Standard Plumbing Services",
+            description="Regular plumbing maintenance and repairs",
+            primary_category="plumbing",
+            pricing_model="hourly",
+            base_rate=Decimal('95.00'),
+            is_available=True,
+            is_emergency_service=False,
+            minimum_notice_hours=24,
+            service_radius_miles=20
+        )
+        
+        self.service_average = VendorServiceCatalog.objects.create(
+            tenant=self.tenant,
+            vendor=self.vendor_average,
+            service_name="Basic Plumbing Repair",
+            description="Basic plumbing repairs",
+            primary_category="plumbing",
+            pricing_model="hourly",
+            base_rate=Decimal('75.00'),
+            is_available=True,
+            is_emergency_service=False,
+            minimum_notice_hours=48,
+            service_radius_miles=15
+        )
+        
+        # Create performance metrics
+        self.metrics_excellent = VendorPerformanceMetrics.objects.create(
+            tenant=self.tenant,
+            vendor=self.vendor_excellent,
+            period_start=date.today() - timedelta(days=90),
+            period_end=date.today(),
+            total_jobs=50,
+            completed_jobs=48,
+            cancelled_jobs=2,
+            average_rating=Decimal('4.8'),
+            on_time_completion_rate=Decimal('96.0'),
+            overall_score=Decimal('92.5')
+        )
+        
+        self.metrics_good = VendorPerformanceMetrics.objects.create(
+            tenant=self.tenant,
+            vendor=self.vendor_good,
+            period_start=date.today() - timedelta(days=90),
+            period_end=date.today(),
+            total_jobs=30,
+            completed_jobs=27,
+            cancelled_jobs=3,
+            average_rating=Decimal('4.2'),
+            on_time_completion_rate=Decimal('85.0'),
+            overall_score=Decimal('80.0')
+        )
+        
+        self.metrics_average = VendorPerformanceMetrics.objects.create(
+            tenant=self.tenant,
+            vendor=self.vendor_average,
+            period_start=date.today() - timedelta(days=90),
+            period_end=date.today(),
+            total_jobs=20,
+            completed_jobs=16,
+            cancelled_jobs=4,
+            average_rating=Decimal('3.5'),
+            on_time_completion_rate=Decimal('70.0'),
+            overall_score=Decimal('65.0')
+        )
+        
+        # Create territories
+        # Manhattan area (close to job location)
+        manhattan_boundary = Polygon.from_bbox((-74.02, 40.70, -73.93, 40.78))
+        self.territory_excellent = VendorTerritory.objects.create(
+            tenant=self.tenant,
+            vendor=self.vendor_excellent,
+            territory_name="Manhattan Coverage",
+            state="NY",
+            zip_codes=["10001", "10002", "10003"],
+            center_latitude=Decimal('40.7128'),
+            center_longitude=Decimal('-74.0060'),
+            radius_miles=10,
+            is_primary=True,
+            priority_level=1,
+            coverage_type="full",
+            standard_response_hours=4,
+            emergency_response_hours=1
+        )
+        
+        # Brooklyn area (further from job location)
+        brooklyn_boundary = Polygon.from_bbox((-74.05, 40.60, -73.85, 40.72))
+        self.territory_average = VendorTerritory.objects.create(
+            tenant=self.tenant,
+            vendor=self.vendor_average,
+            territory_name="Brooklyn Coverage",
+            state="NY",
+            zip_codes=["11201", "11202", "11203"],
+            center_latitude=Decimal('40.6782'),
+            center_longitude=Decimal('-73.9442'),
+            radius_miles=20,
+            is_primary=True,
+            priority_level=3,
+            coverage_type="limited",
+            standard_response_hours=24,
+            emergency_response_hours=4
+        )
+        
+        # Create availability records
+        self.availability_excellent = VendorAvailability.objects.create(
+            tenant=self.tenant,
+            vendor=self.vendor_excellent,
+            date=date.today(),
+            start_time="08:00:00",
+            end_time="18:00:00",
+            is_available=True,
+            emergency_available=True,
+            max_concurrent_jobs=3,
+            current_bookings=1
+        )
+        
+        self.availability_good = VendorAvailability.objects.create(
+            tenant=self.tenant,
+            vendor=self.vendor_good,
+            date=date.today(),
+            start_time="09:00:00",
+            end_time="17:00:00",
+            is_available=True,
+            emergency_available=False,
+            max_concurrent_jobs=2,
+            current_bookings=0
+        )
+        
+        # Create maintenance request and work order
+        self.maintenance_request = MaintenanceRequest.objects.create(
+            tenant=self.tenant,
+            unit=self.unit,
+            category=self.plumbing_category,
+            requested_by=self.admin_user,
+            title="Emergency Pipe Burst",
+            description="Main water pipe burst in unit 101",
+            priority="high",
+            status="submitted"
+        )
+        
+        self.work_order = WorkOrder.objects.create(
+            maintenance_request=self.maintenance_request,
+            assigned_to=self.admin_user,
+            title="Emergency Pipe Repair",
+            description="Repair burst water pipe",
+            status="pending",
+            due_date=date.today() + timedelta(days=1),
+            estimated_cost=Decimal('300.00')
+        )
+
+    # Happy Path Tests
+    def test_basic_vendor_matching_by_service_category(self):
+        """Test basic vendor matching by service category."""
+        matching_service = VendorMatchingService()
+        
+        matches = matching_service.find_matching_vendors(
+            tenant=self.tenant,
+            service_category="plumbing",
+            location=Point(-74.0060, 40.7128)
+        )
+        
+        self.assertGreater(len(matches), 0)
+        
+        # Verify all matches are for plumbing services
+        for match in matches:
+            vendor = match['vendor']
+            self.assertTrue(
+                vendor.service_catalog.filter(primary_category="plumbing").exists()
+            )
+
+    def test_vendor_matching_with_scoring(self):
+        """Test vendor matching with comprehensive scoring."""
+        matching_service = VendorMatchingService()
+        
+        matches = matching_service.find_matching_vendors(
+            tenant=self.tenant,
+            service_category="plumbing",
+            location=Point(-74.0060, 40.7128),
+            is_emergency=False,
+            include_scoring=True
+        )
+        
+        self.assertGreater(len(matches), 0)
+        
+        # Verify matches are sorted by score (highest first)
+        for i in range(len(matches) - 1):
+            self.assertGreaterEqual(
+                matches[i]['total_score'],
+                matches[i + 1]['total_score']
+            )
+        
+        # Excellent vendor should score highest
+        top_match = matches[0]
+        self.assertEqual(top_match['vendor'].vendor_code, 'VEND001')
+
+    def test_emergency_vendor_matching(self):
+        """Test emergency vendor matching prioritizes emergency services."""
+        matching_service = VendorMatchingService()
+        
+        matches = matching_service.find_matching_vendors(
+            tenant=self.tenant,
+            service_category="plumbing",
+            location=Point(-74.0060, 40.7128),
+            is_emergency=True,
+            include_scoring=True
+        )
+        
+        self.assertGreater(len(matches), 0)
+        
+        # Emergency-capable vendors should be prioritized
+        top_matches = matches[:2]  # Check top 2 matches
+        for match in top_matches:
+            vendor = match['vendor']
+            has_emergency_service = vendor.service_catalog.filter(
+                is_emergency_service=True
+            ).exists()
+            self.assertTrue(has_emergency_service)
+
+    def test_location_based_vendor_matching(self):
+        """Test location-based vendor matching considers distance."""
+        matching_service = VendorMatchingService()
+        
+        # Test matching for Manhattan location (close to excellent vendor)
+        manhattan_matches = matching_service.find_matching_vendors(
+            tenant=self.tenant,
+            service_category="plumbing",
+            location=Point(-74.0060, 40.7128),  # Manhattan
+            max_distance_miles=15,
+            include_scoring=True
+        )
+        
+        # Test matching for Brooklyn location (close to average vendor)
+        brooklyn_matches = matching_service.find_matching_vendors(
+            tenant=self.tenant,
+            service_category="plumbing",
+            location=Point(-73.9442, 40.6782),  # Brooklyn
+            max_distance_miles=15,
+            include_scoring=True
+        )
+        
+        # Manhattan location should favor excellent vendor
+        if manhattan_matches:
+            top_manhattan = manhattan_matches[0]['vendor']
+            self.assertEqual(top_manhattan.vendor_code, 'VEND001')
+        
+        # Both should return some matches
+        self.assertGreater(len(manhattan_matches), 0)
+
+    # Edge Cases Tests
+    def test_vendor_matching_no_available_vendors(self):
+        """Test vendor matching when no vendors are available."""
+        # Make all vendors unavailable
+        VendorProfile.objects.filter(tenant=self.tenant).update(is_active=False)
+        
+        matching_service = VendorMatchingService()
+        
+        matches = matching_service.find_matching_vendors(
+            tenant=self.tenant,
+            service_category="plumbing",
+            location=Point(-74.0060, 40.7128)
+        )
+        
+        self.assertEqual(len(matches), 0)
+
+    def test_vendor_matching_unsupported_service_category(self):
+        """Test vendor matching for unsupported service category."""
+        matching_service = VendorMatchingService()
+        
+        matches = matching_service.find_matching_vendors(
+            tenant=self.tenant,
+            service_category="underwater_basket_weaving",
+            location=Point(-74.0060, 40.7128)
+        )
+        
+        self.assertEqual(len(matches), 0)
+
+    def test_vendor_matching_extreme_distance(self):
+        """Test vendor matching with extreme distance requirements."""
+        matching_service = VendorMatchingService()
+        
+        # Very small radius should limit matches
+        close_matches = matching_service.find_matching_vendors(
+            tenant=self.tenant,
+            service_category="plumbing",
+            location=Point(-74.0060, 40.7128),
+            max_distance_miles=1  # Very small radius
+        )
+        
+        # Very large radius should include all vendors
+        far_matches = matching_service.find_matching_vendors(
+            tenant=self.tenant,
+            service_category="plumbing",
+            location=Point(-74.0060, 40.7128),
+            max_distance_miles=1000  # Very large radius
+        )
+        
+        self.assertLessEqual(len(close_matches), len(far_matches))
+
+    def test_vendor_matching_with_availability_constraints(self):
+        """Test vendor matching considers availability constraints."""
+        # Make all vendors fully booked
+        VendorAvailability.objects.filter(
+            tenant=self.tenant,
+            date=date.today()
+        ).update(current_bookings=3, is_available=False)
+        
+        matching_service = VendorMatchingService()
+        
+        matches = matching_service.find_matching_vendors(
+            tenant=self.tenant,
+            service_category="plumbing",
+            location=Point(-74.0060, 40.7128),
+            check_availability=True,
+            required_date=date.today()
+        )
+        
+        # Should return fewer or no matches when availability is constrained
+        self.assertLessEqual(len(matches), 1)
+
+    # Error Handling Tests
+    def test_vendor_matching_with_invalid_location(self):
+        """Test vendor matching with invalid location data."""
+        matching_service = VendorMatchingService()
+        
+        # Test with None location
+        matches = matching_service.find_matching_vendors(
+            tenant=self.tenant,
+            service_category="plumbing",
+            location=None
+        )
+        
+        # Should still return matches but without location scoring
+        self.assertGreater(len(matches), 0)
+
+    def test_vendor_matching_performance_scoring(self):
+        """Test vendor matching performance-based scoring."""
+        matching_service = VendorMatchingService()
+        
+        matches = matching_service.find_matching_vendors(
+            tenant=self.tenant,
+            service_category="plumbing",
+            location=Point(-74.0060, 40.7128),
+            include_scoring=True,
+            weight_performance=0.5  # Heavy performance weighting
+        )
+        
+        self.assertGreater(len(matches), 0)
+        
+        # Verify performance scores are included
+        for match in matches:
+            self.assertIn('performance_score', match)
+            self.assertIn('total_score', match)
+
+
+class VendorMatchingServiceTestCase(TestCase):
+    """Test case for VendorMatchingService methods."""
+    
+    def setUp(self):
+        """Set up test data."""
+        self.tenant = Tenant.objects.create(
+            name="Service Test Tenant",
+            slug="service-test",
+            domain="servicetest.localhost"
+        )
+        
+        self.vendor = VendorProfile.objects.create(
+            tenant=self.tenant,
+            business_name="Test Service Vendor",
+            primary_contact_name="Service Test",
+            primary_phone="555-0100",
+            primary_email="service@test.com",
+            business_address_line1="123 Service St",
+            business_city="Test City",
+            business_state="NY",
+            business_zip_code="10001"
+        )
+        
+        self.matching_service = VendorMatchingService()
+
+    def test_calculate_distance_score(self):
+        """Test distance score calculation."""
+        # Test various distances
+        score_close = self.matching_service._calculate_distance_score(5.0, 25.0)
+        score_medium = self.matching_service._calculate_distance_score(15.0, 25.0)
+        score_far = self.matching_service._calculate_distance_score(25.0, 25.0)
+        score_too_far = self.matching_service._calculate_distance_score(30.0, 25.0)
+        
+        # Closer should score higher
+        self.assertGreater(score_close, score_medium)
+        self.assertGreater(score_medium, score_far)
+        self.assertEqual(score_too_far, 0)  # Outside radius
+
+    def test_calculate_performance_score(self):
+        """Test performance score calculation."""
+        # Create metrics
+        good_metrics = VendorPerformanceMetrics.objects.create(
+            tenant=self.tenant,
+            vendor=self.vendor,
+            period_start=date.today() - timedelta(days=90),
+            period_end=date.today(),
+            overall_score=Decimal('85.0')
+        )
+        
+        score = self.matching_service._calculate_performance_score(self.vendor)
+        self.assertEqual(score, 85.0)
+
+    def test_calculate_availability_score(self):
+        """Test availability score calculation."""
+        # Create availability
+        availability = VendorAvailability.objects.create(
+            tenant=self.tenant,
+            vendor=self.vendor,
+            date=date.today(),
+            start_time="08:00:00",
+            end_time="18:00:00",
+            is_available=True,
+            max_concurrent_jobs=3,
+            current_bookings=1
+        )
+        
+        score = self.matching_service._calculate_availability_score(
+            self.vendor, date.today()
+        )
+        
+        # Should return a positive score
+        self.assertGreater(score, 0)
+
+    def test_calculate_preference_score(self):
+        """Test preference score calculation."""
+        # Test preferred vendor
+        self.vendor.is_preferred = True
+        self.vendor.save()
+        
+        score_preferred = self.matching_service._calculate_preference_score(self.vendor)
+        
+        # Test non-preferred vendor
+        self.vendor.is_preferred = False
+        self.vendor.save()
+        
+        score_regular = self.matching_service._calculate_preference_score(self.vendor)
+        
+        # Preferred should score higher
+        self.assertGreater(score_preferred, score_regular)
+
+
+class VendorMatchingAPITestCase(APITestCase):
+    """Test case for vendor matching API endpoints."""
+    
+    def setUp(self):
+        """Set up test data."""
+        self.tenant = Tenant.objects.create(
+            name="API Test Tenant",
+            slug="api-test",
+            domain="apitest.localhost"
+        )
+        
+        self.user = User.objects.create_user(
+            email="user@apitest.com",
+            password="testpass123",
+            tenant=self.tenant,
+            role="MANAGER"
+        )
+        
+        self.vendor = VendorProfile.objects.create(
+            tenant=self.tenant,
+            business_name="API Test Vendor",
+            primary_contact_name="API Test",
+            primary_phone="555-0100",
+            primary_email="api@test.com",
+            business_address_line1="123 API St",
+            business_city="Test City",
+            business_state="NY",
+            business_zip_code="10001",
+            is_active=True,
+            is_verified=True
+        )
+        
+        self.service_catalog = VendorServiceCatalog.objects.create(
+            tenant=self.tenant,
+            vendor=self.vendor,
+            service_name="API Test Service",
+            primary_category="plumbing",
+            is_available=True
+        )
+        
+        self.client = APIClient()
+
+    def authenticate_user(self, user):
+        """Helper method to authenticate a user."""
+        self.client.force_authenticate(user=user)
+
+    def test_vendor_matching_api_success(self):
+        """Test successful vendor matching API call."""
+        self.authenticate_user(self.user)
+        
+        url = reverse('vendor-matching')
+        data = {
+            'service_category': 'plumbing',
+            'latitude': 40.7128,
+            'longitude': -74.0060,
+            'is_emergency': False
+        }
+        
+        response = self.client.post(url, data, format='json')
+        
+        self.assertEqual(response.status_code, status.HTTP_200_OK)
+        self.assertIn('matches', response.data)
+        self.assertGreater(len(response.data['matches']), 0)
+
+    def test_vendor_matching_api_missing_parameters(self):
+        """Test vendor matching API with missing parameters."""
+        self.authenticate_user(self.user)
+        
+        url = reverse('vendor-matching')
+        data = {
+            'service_category': 'plumbing'
+            # Missing location data
+        }
+        
+        response = self.client.post(url, data, format='json')
+        
+        self.assertEqual(response.status_code, status.HTTP_400_BAD_REQUEST)
+
+    def test_vendor_matching_api_unauthorized(self):
+        """Test vendor matching API requires authentication."""
+        url = reverse('vendor-matching')
+        data = {
+            'service_category': 'plumbing',
+            'latitude': 40.7128,
+            'longitude': -74.0060
+        }
+        
+        response = self.client.post(url, data, format='json')
+        
+        self.assertEqual(response.status_code, status.HTTP_401_UNAUTHORIZED)
+
+
+class VendorScoringIntegrationTestCase(TestCase):
+    """Integration test case for comprehensive vendor scoring."""
+    
+    def setUp(self):
+        """Set up comprehensive test data."""
+        self.tenant = Tenant.objects.create(
+            name="Scoring Test Tenant",
+            slug="scoring-test",
+            domain="scoringtest.localhost"
+        )
+        
+        # Create vendor with all scoring factors
+        self.comprehensive_vendor = VendorProfile.objects.create(
+            tenant=self.tenant,
+            business_name="Comprehensive Test Vendor",
+            primary_contact_name="Comprehensive Test",
+            primary_phone="555-0100",
+            primary_email="comprehensive@test.com",
+            business_address_line1="123 Comprehensive St",
+            business_city="Test City",
+            business_state="NY",
+            business_zip_code="10001",
+            is_active=True,
+            is_verified=True,
+            is_preferred=True
+        )
+        
+        # Create service catalog
+        self.service = VendorServiceCatalog.objects.create(
+            tenant=self.tenant,
+            vendor=self.comprehensive_vendor,
+            service_name="Comprehensive Service",
+            primary_category="plumbing",
+            base_rate=Decimal('100.00'),
+            is_available=True,
+            is_emergency_service=True,
+            service_radius_miles=25
+        )
+        
+        # Create performance metrics
+        self.metrics = VendorPerformanceMetrics.objects.create(
+            tenant=self.tenant,
+            vendor=self.comprehensive_vendor,
+            period_start=date.today() - timedelta(days=90),
+            period_end=date.today(),
+            total_jobs=40,
+            completed_jobs=38,
+            average_rating=Decimal('4.7'),
+            on_time_completion_rate=Decimal('95.0'),
+            overall_score=Decimal('90.0')
+        )
+        
+        # Create territory
+        self.territory = VendorTerritory.objects.create(
+            tenant=self.tenant,
+            vendor=self.comprehensive_vendor,
+            territory_name="Comprehensive Territory",
+            state="NY",
+            center_latitude=Decimal('40.7128'),
+            center_longitude=Decimal('-74.0060'),
+            radius_miles=20,
+            is_primary=True,
+            priority_level=1
+        )
+        
+        # Create availability
+        self.availability = VendorAvailability.objects.create(
+            tenant=self.tenant,
+            vendor=self.comprehensive_vendor,
+            date=date.today(),
+            start_time="08:00:00",
+            end_time="18:00:00",
+            is_available=True,
+            emergency_available=True,
+            max_concurrent_jobs=3,
+            current_bookings=0
+        )
+
+    def test_comprehensive_vendor_scoring(self):
+        """Test comprehensive vendor scoring with all factors."""
+        matching_service = VendorMatchingService()
+        
+        matches = matching_service.find_matching_vendors(
+            tenant=self.tenant,
+            service_category="plumbing",
+            location=Point(-74.0060, 40.7128),
+            is_emergency=True,
+            include_scoring=True,
+            required_date=date.today()
+        )
+        
+        self.assertGreater(len(matches), 0)
+        
+        match = matches[0]
+        self.assertEqual(match['vendor'], self.comprehensive_vendor)
+        
+        # Verify all scoring components are present
+        self.assertIn('distance_score', match)
+        self.assertIn('performance_score', match)
+        self.assertIn('availability_score', match)
+        self.assertIn('preference_score', match)
+        self.assertIn('total_score', match)
+        
+        # High-quality vendor should have high total score
+        self.assertGreater(match['total_score'], 70.0)

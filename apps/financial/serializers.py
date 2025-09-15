@@ -439,6 +439,267 @@ class AccountsReceivableAgingSerializer(serializers.Serializer):
 
 
 # =============================================================================
+# PHASE 3: ADVANCED FINANCIAL MANAGEMENT SERIALIZERS
+# =============================================================================
+
+class BankAccountSerializer(serializers.Serializer):
+    """Serializer for BankAccount with multi-currency support."""
+    
+    id = serializers.UUIDField(read_only=True)
+    account_name = serializers.CharField(max_length=200)
+    account_number = serializers.CharField(max_length=50, write_only=True)
+    account_number_masked = serializers.CharField(read_only=True)
+    bank_name = serializers.CharField(max_length=200)
+    routing_number = serializers.CharField(max_length=20, write_only=True)
+    account_type = serializers.ChoiceField(choices=[
+        ('checking', 'Checking'),
+        ('savings', 'Savings'),
+        ('money_market', 'Money Market'),
+        ('credit_line', 'Credit Line'),
+    ])
+    currency = serializers.CharField(max_length=3, default='USD')
+    current_balance = serializers.DecimalField(max_digits=15, decimal_places=2, read_only=True)
+    available_balance = serializers.DecimalField(max_digits=15, decimal_places=2, read_only=True)
+    is_active = serializers.BooleanField(default=True)
+    is_default = serializers.BooleanField(default=False)
+    is_reconciled = serializers.BooleanField(read_only=True)
+    last_reconciled_at = serializers.DateTimeField(read_only=True)
+    created_at = serializers.DateTimeField(read_only=True)
+    updated_at = serializers.DateTimeField(read_only=True)
+
+    def validate(self, data):
+        """Validate bank account data."""
+        # Only one default account per currency per tenant
+        if data.get('is_default', False):
+            request = self.context.get('request')
+            if request and hasattr(request, 'tenant'):
+                # This would integrate with actual BankAccount model when implemented
+                # For now, just validate the data structure
+                pass
+        
+        return data
+
+
+class PaymentRequestSerializer(serializers.Serializer):
+    """Serializer for PaymentRequest with approval workflow."""
+    
+    id = serializers.UUIDField(read_only=True)
+    request_number = serializers.CharField(read_only=True)
+    requested_by = serializers.CharField(source='requested_by.get_full_name', read_only=True)
+    payee_name = serializers.CharField(max_length=200)
+    payee_type = serializers.ChoiceField(choices=[
+        ('vendor', 'Vendor'),
+        ('contractor', 'Contractor'),
+        ('employee', 'Employee'),
+        ('tenant', 'Tenant'),
+        ('other', 'Other'),
+    ])
+    amount = serializers.DecimalField(max_digits=12, decimal_places=2)
+    currency = serializers.CharField(max_length=3, default='USD')
+    description = serializers.CharField(max_length=500)
+    priority = serializers.ChoiceField(choices=[
+        ('low', 'Low'),
+        ('medium', 'Medium'),
+        ('high', 'High'),
+        ('urgent', 'Urgent'),
+    ], default='medium')
+    payment_method = serializers.ChoiceField(choices=[
+        ('check', 'Check'),
+        ('ach', 'ACH Transfer'),
+        ('wire', 'Wire Transfer'),
+        ('card', 'Credit Card'),
+    ])
+    bank_account = BankAccountSerializer(read_only=True)
+    requested_payment_date = serializers.DateField()
+    reference_type = serializers.CharField(max_length=50, required=False)
+    reference_id = serializers.UUIDField(required=False)
+    status = serializers.ChoiceField(choices=[
+        ('pending', 'Pending Review'),
+        ('approved', 'Approved'),
+        ('rejected', 'Rejected'),
+        ('processing', 'Processing'),
+        ('completed', 'Completed'),
+        ('failed', 'Failed'),
+    ], read_only=True)
+    approval_required = serializers.BooleanField(read_only=True)
+    dual_approval_required = serializers.BooleanField(read_only=True)
+    created_at = serializers.DateTimeField(read_only=True)
+    updated_at = serializers.DateTimeField(read_only=True)
+
+
+class PaymentApprovalSerializer(serializers.Serializer):
+    """Serializer for PaymentApproval with dual-control authorization."""
+    
+    id = serializers.UUIDField(read_only=True)
+    payment_request = PaymentRequestSerializer(read_only=True)
+    approver = serializers.CharField(source='approver.get_full_name', read_only=True)
+    approval_level = serializers.ChoiceField(choices=[
+        (1, 'First Approval'),
+        (2, 'Final Approval'),
+    ], read_only=True)
+    status = serializers.ChoiceField(choices=[
+        ('pending', 'Pending'),
+        ('approved', 'Approved'),
+        ('rejected', 'Rejected'),
+    ])
+    comments = serializers.CharField(max_length=500, required=False)
+    approved_at = serializers.DateTimeField(read_only=True)
+    is_final_approval = serializers.BooleanField(read_only=True)
+    created_at = serializers.DateTimeField(read_only=True)
+
+
+class CommissionSerializer(serializers.Serializer):
+    """Serializer for Commission calculations."""
+    
+    id = serializers.UUIDField(read_only=True)
+    commission_type = serializers.ChoiceField(choices=[
+        ('lease_signing', 'Lease Signing'),
+        ('renewal', 'Lease Renewal'),
+        ('referral', 'Referral'),
+        ('maintenance', 'Maintenance'),
+        ('sale', 'Property Sale'),
+    ])
+    agent = serializers.CharField(source='agent.get_full_name', read_only=True)
+    agent_id = serializers.UUIDField()
+    property_id = serializers.UUIDField(required=False)
+    lease_id = serializers.UUIDField(required=False)
+    base_amount = serializers.DecimalField(max_digits=12, decimal_places=2)
+    commission_rate = serializers.DecimalField(max_digits=5, decimal_places=4)
+    commission_amount = serializers.DecimalField(max_digits=12, decimal_places=2, read_only=True)
+    status = serializers.ChoiceField(choices=[
+        ('pending', 'Pending'),
+        ('approved', 'Approved'),
+        ('paid', 'Paid'),
+        ('cancelled', 'Cancelled'),
+    ], read_only=True)
+    earned_date = serializers.DateField()
+    payout_date = serializers.DateField(read_only=True)
+    description = serializers.CharField(max_length=500, required=False)
+    created_at = serializers.DateTimeField(read_only=True)
+    updated_at = serializers.DateTimeField(read_only=True)
+
+
+class TreasuryReportSerializer(serializers.Serializer):
+    """Serializer for TreasuryReport financial summaries."""
+    
+    report_date = serializers.DateField()
+    report_type = serializers.ChoiceField(choices=[
+        ('daily', 'Daily Summary'),
+        ('weekly', 'Weekly Summary'),
+        ('monthly', 'Monthly Summary'),
+        ('quarterly', 'Quarterly Summary'),
+    ])
+    
+    # Cash Position
+    total_cash = serializers.DecimalField(max_digits=15, decimal_places=2)
+    bank_balances = serializers.ListField(
+        child=serializers.DictField()
+    )
+    
+    # Cash Flow
+    cash_inflows = serializers.DecimalField(max_digits=15, decimal_places=2)
+    cash_outflows = serializers.DecimalField(max_digits=15, decimal_places=2)
+    net_cash_flow = serializers.DecimalField(max_digits=15, decimal_places=2)
+    
+    # Accounts Receivable
+    total_receivables = serializers.DecimalField(max_digits=15, decimal_places=2)
+    current_receivables = serializers.DecimalField(max_digits=15, decimal_places=2)
+    overdue_receivables = serializers.DecimalField(max_digits=15, decimal_places=2)
+    
+    # Accounts Payable
+    total_payables = serializers.DecimalField(max_digits=15, decimal_places=2)
+    current_payables = serializers.DecimalField(max_digits=15, decimal_places=2)
+    overdue_payables = serializers.DecimalField(max_digits=15, decimal_places=2)
+    
+    # Key Metrics
+    collection_rate = serializers.DecimalField(max_digits=5, decimal_places=2)
+    dso = serializers.IntegerField()  # Days Sales Outstanding
+    dpo = serializers.IntegerField()  # Days Payable Outstanding
+    
+    # Forecasting
+    projected_cash_flow = serializers.ListField(
+        child=serializers.DictField()
+    )
+
+
+class ReconciliationSerializer(serializers.ModelSerializer):
+    """Enhanced serializer for bank reconciliation."""
+    
+    class Meta:
+        model = AccountReconciliation
+        fields = [
+            'id', 'account', 'reconciliation_date', 'book_balance', 'bank_balance',
+            'adjusted_book_balance', 'outstanding_deposits', 'outstanding_checks',
+            'bank_fees', 'interest_earned', 'status', 'reconciled_at', 'reconciled_by',
+            'notes', 'difference', 'is_balanced', 'created_at', 'updated_at'
+        ]
+        read_only_fields = [
+            'id', 'adjusted_book_balance', 'reconciled_at', 'difference', 'is_balanced',
+            'created_at', 'updated_at'
+        ]
+    
+    difference = serializers.DecimalField(max_digits=15, decimal_places=2, read_only=True)
+    is_balanced = serializers.BooleanField(read_only=True)
+    reconciliation_items = serializers.ListField(
+        child=serializers.DictField(), 
+        read_only=True
+    )
+
+
+class FinancialAuditSerializer(serializers.Serializer):
+    """Serializer for financial audit trail."""
+    
+    id = serializers.UUIDField(read_only=True)
+    audit_type = serializers.ChoiceField(choices=[
+        ('transaction', 'Transaction'),
+        ('payment', 'Payment'),
+        ('approval', 'Approval'),
+        ('reconciliation', 'Reconciliation'),
+        ('report', 'Report Access'),
+    ])
+    entity_type = serializers.CharField(max_length=50)
+    entity_id = serializers.UUIDField()
+    action = serializers.ChoiceField(choices=[
+        ('create', 'Created'),
+        ('update', 'Updated'),
+        ('delete', 'Deleted'),
+        ('approve', 'Approved'),
+        ('reject', 'Rejected'),
+        ('view', 'Viewed'),
+    ])
+    user = serializers.CharField(source='user.get_full_name', read_only=True)
+    ip_address = serializers.IPAddressField(read_only=True)
+    user_agent = serializers.CharField(max_length=500, read_only=True)
+    changes = serializers.JSONField(read_only=True)
+    timestamp = serializers.DateTimeField(read_only=True)
+    
+    # Financial specific fields
+    amount = serializers.DecimalField(max_digits=15, decimal_places=2, required=False)
+    currency = serializers.CharField(max_length=3, required=False)
+    reference_number = serializers.CharField(max_length=100, required=False)
+
+
+# Enhanced Transaction Serializer for Phase 3
+class EnhancedTransactionSerializer(TransactionSerializer):
+    """Enhanced Transaction serializer with balance calculations and audit trail."""
+    
+    balance_before = serializers.DecimalField(max_digits=15, decimal_places=2, read_only=True)
+    balance_after = serializers.DecimalField(max_digits=15, decimal_places=2, read_only=True)
+    requires_approval = serializers.BooleanField(read_only=True)
+    approval_status = serializers.CharField(max_length=20, read_only=True)
+    approved_by = serializers.CharField(source='approved_by.get_full_name', read_only=True)
+    approved_at = serializers.DateTimeField(read_only=True)
+    reconciliation_status = serializers.CharField(max_length=20, read_only=True)
+    audit_trail = FinancialAuditSerializer(many=True, read_only=True)
+    
+    class Meta(TransactionSerializer.Meta):
+        fields = TransactionSerializer.Meta.fields + [
+            'balance_before', 'balance_after', 'requires_approval', 'approval_status',
+            'approved_by', 'approved_at', 'reconciliation_status', 'audit_trail'
+        ]
+
+
+# =============================================================================
 # FINANCIAL SUMMARY SERIALIZERS  
 # =============================================================================
 

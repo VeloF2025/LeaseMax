@@ -9,7 +9,8 @@ from django.test import TestCase
 from django.contrib.auth import get_user_model
 from django.core.exceptions import ValidationError
 from django.db import IntegrityError
-from django.contrib.gis.geos import Point
+# GIS support disabled for Windows development
+# from django.contrib.gis.geos import Point
 from factory import django as django_factory
 from factory import Faker, SubFactory, LazyAttribute
 import factory

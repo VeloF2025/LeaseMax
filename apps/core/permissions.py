@@ -113,3 +113,32 @@ class CanViewTenantData(permissions.BasePermission):
             return obj.tenant == request.user.tenant
         
         return False
+
+
+class TenantAwarePermission(permissions.BasePermission):
+    """
+    Base permission class for tenant-aware operations.
+    Ensures users can only access data within their tenant.
+    """
+    def has_permission(self, request, view):
+        # User must be authenticated
+        if not request.user.is_authenticated:
+            return False
+        
+        # System admins have full access
+        if getattr(request.user, 'is_system_admin', False):
+            return True
+        
+        # User must belong to a tenant
+        return hasattr(request.user, 'tenant') and request.user.tenant is not None
+    
+    def has_object_permission(self, request, view, obj):
+        # System admins have full access
+        if getattr(request.user, 'is_system_admin', False):
+            return True
+        
+        # Check if the object belongs to the user's tenant
+        if hasattr(obj, 'tenant'):
+            return obj.tenant == request.user.tenant
+        
+        return False

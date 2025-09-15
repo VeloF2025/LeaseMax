@@ -21,7 +21,7 @@ from rest_framework.exceptions import ValidationError, PermissionDenied as DRFPe
 from rest_framework.parsers import MultiPartParser, FormParser
 from rest_framework.response import Response
 
-from apps.core.permissions import TenantPermission
+from apps.core.permissions import TenantAwarePermission as TenantPermission
 from apps.core.mixins import TenantQuerysetMixin
 
 from .models import (
@@ -33,12 +33,13 @@ from .models import (
 )
 from .serializers import (
     DocumentCategorySerializer, DocumentFolderSerializer, DocumentSerializer,
-    DocumentVersionSerializer, DocumentTemplateSerializer, DocumentShareSerializer,
-    DocumentPermissionSerializer, SignatureRequestSerializer, SignatureFieldSerializer,
-    DocumentAuditLogSerializer, DocumentProcessSerializer, DocumentWorkflowSerializer,
-    DocumentWorkflowStepSerializer, DocumentWorkflowProcessSerializer,
+    DocumentVersionSerializer, DocumentVersionLegacySerializer, DocumentTemplateSerializer, 
+    DocumentShareSerializer, DocumentPermissionSerializer, SignatureRequestSerializer, 
+    SignatureFieldSerializer, DocumentAuditLogSerializer, DocumentProcessSerializer, 
+    DocumentWorkflowSerializer, DocumentWorkflowStepSerializer, DocumentWorkflowProcessSerializer,
     DocumentListSerializer, DocumentUploadSerializer, DocumentShareCreateSerializer,
-    BulkDocumentActionSerializer
+    BulkDocumentActionSerializer, OCRResultSerializer, ESignatureRequestSerializer,
+    BulkDocumentUploadSerializer
 )
 from .services import (
     FileStorageService, DocumentProcessingService, ESignatureService,
@@ -449,6 +450,320 @@ class DocumentViewSet(TenantQuerysetMixin, viewsets.ModelViewSet):
         
         return Response({'message': message, 'affected_count': count})
     
+    @action(detail=True, methods=['post'])
+    def upload_document(self, request, pk=None):
+        """Enhanced document upload with virus scanning."""
+        if 'file' not in request.FILES:
+            return Response(
+                {'error': 'File is required'},
+                status=status.HTTP_400_BAD_REQUEST
+            )
+        
+        file = request.FILES['file']
+        title = request.data.get('title', os.path.splitext(file.name)[0])
+        description = request.data.get('description', '')
+        category_id = request.data.get('category')
+        folder_id = request.data.get('folder')
+        
+        # Validate category
+        try:
+            category = DocumentCategory.objects.get(
+                id=category_id,
+                tenant=request.user.tenant
+            )
+        except DocumentCategory.DoesNotExist:
+            return Response(
+                {'error': 'Category not found'},
+                status=status.HTTP_400_BAD_REQUEST
+            )
+        
+        # Validate folder if provided
+        folder = None
+        if folder_id:
+            try:
+                folder = DocumentFolder.objects.get(
+                    id=folder_id,
+                    tenant=request.user.tenant
+                )
+            except DocumentFolder.DoesNotExist:
+                return Response(
+                    {'error': 'Folder not found'},
+                    status=status.HTTP_400_BAD_REQUEST
+                )
+        
+        # Validate file
+        storage_service = FileStorageService()
+        try:
+            storage_service.validate_file(file)
+        except ValidationError as e:
+            return Response(
+                {'error': str(e)},
+                status=status.HTTP_400_BAD_REQUEST
+            )
+        
+        # Perform virus scan
+        virus_scan_result = storage_service.scan_for_virus(file)
+        if not virus_scan_result['is_clean']:
+            return Response(
+                {
+                    'error': 'File failed virus scan',
+                    'threats': virus_scan_result['threats']
+                },
+                status=status.HTTP_400_BAD_REQUEST
+            )
+        
+        # Create document
+        document = Document.objects.create(
+            title=title,
+            description=description,
+            category=category,
+            folder=folder,
+            file=file,
+            file_name=file.name,
+            file_size=file.size,
+            file_type=getattr(file, 'content_type', 'application/octet-stream'),
+            uploaded_by=request.user,
+            tenant=request.user.tenant
+        )
+        
+        # Start background processing
+        processing_service = DocumentProcessingService()
+        processing_service.start_processing(
+            document=document,
+            operations=['OCR', 'INDEX', 'THUMBNAIL']
+        )
+        
+        # Create audit log
+        DocumentAuditLog.objects.create(
+            tenant=document.tenant,
+            document=document,
+            user=request.user,
+            action='UPLOAD',
+            details=f'Document "{document.title}" uploaded with virus scanning',
+            ip_address=self.get_client_ip(),
+            user_agent=request.META.get('HTTP_USER_AGENT', '')
+        )
+        
+        serializer = self.get_serializer(document)
+        return Response(serializer.data, status=status.HTTP_201_CREATED)
+    
+    @action(detail=True, methods=['post'])
+    def rollback_version(self, request, pk=None):
+        """Rollback document to a previous version."""
+        document = self.get_object()
+        
+        # Check edit permission
+        if not document.user_has_access(request.user, 'EDIT'):
+            raise DRFPermissionDenied("You don't have permission to edit this document")
+        
+        version_number = request.data.get('version_number')
+        if not version_number:
+            return Response(
+                {'error': 'Version number is required'},
+                status=status.HTTP_400_BAD_REQUEST
+            )
+        
+        try:
+            version = document.versions.get(version_number=version_number)
+        except DocumentVersion.DoesNotExist:
+            return Response(
+                {'error': 'Version not found'},
+                status=status.HTTP_404_NOT_FOUND
+            )
+        
+        # Create new version with rollback content
+        rollback_version = document.create_version(
+            file=version.file,
+            uploaded_by=request.user,
+            change_summary=f'Rollback to version {version_number}'
+        )
+        
+        # Update document file reference
+        document.file = version.file
+        document.save(update_fields=['file'])
+        
+        # Create audit log
+        DocumentAuditLog.objects.create(
+            tenant=document.tenant,
+            document=document,
+            user=request.user,
+            action='VERSION_CREATE',
+            details=f'Document rolled back to version {version_number}',
+            ip_address=self.get_client_ip(),
+            user_agent=request.META.get('HTTP_USER_AGENT', '')
+        )
+        
+        serializer = DocumentVersionSerializer(rollback_version, context={'request': request})
+        return Response(serializer.data, status=status.HTTP_201_CREATED)
+    
+    @action(detail=True, methods=['post'])
+    def ocr_extract(self, request, pk=None):
+        """Perform OCR text extraction on document."""
+        document = self.get_object()
+        
+        # Check view permission
+        if not document.user_has_access(request.user, 'VIEW'):
+            raise DRFPermissionDenied("You don't have permission to access this document")
+        
+        if not document.file:
+            return Response(
+                {'error': 'No file attached to document'},
+                status=status.HTTP_400_BAD_REQUEST
+            )
+        
+        # Initialize OCR service
+        from .services import OCRService
+        ocr_service = OCRService()
+        
+        try:
+            # Perform OCR extraction
+            extracted_text = ocr_service.extract_text(document.file)
+            confidence_score = ocr_service.get_confidence_score(extracted_text)
+            
+            # Update document with extracted text
+            document.extracted_text = extracted_text
+            document.save(update_fields=['extracted_text'])
+            
+            # Create processing record
+            DocumentProcess.objects.create(
+                tenant=document.tenant,
+                document=document,
+                process_type='OCR',
+                status='COMPLETED',
+                result_data={
+                    'extracted_text': extracted_text,
+                    'confidence_score': confidence_score,
+                    'character_count': len(extracted_text),
+                    'word_count': len(extracted_text.split()) if extracted_text else 0
+                }
+            )
+            
+            # Create audit log
+            DocumentAuditLog.objects.create(
+                tenant=document.tenant,
+                document=document,
+                user=request.user,
+                action='OCR',
+                details=f'OCR text extraction completed (confidence: {confidence_score:.2f})',
+                ip_address=self.get_client_ip(),
+                user_agent=request.META.get('HTTP_USER_AGENT', '')
+            )
+            
+            # Return OCR results
+            ocr_result = {
+                'extracted_text': extracted_text,
+                'confidence_score': confidence_score,
+                'language_detected': 'en',  # Mock - in production, detect language
+                'page_count': 1,  # Mock - in production, count actual pages
+                'processing_time': 1.5,  # Mock processing time
+                'metadata': {
+                    'file_type': document.file_type,
+                    'file_size': document.file_size
+                },
+                'word_count': len(extracted_text.split()) if extracted_text else 0,
+                'character_count': len(extracted_text),
+                'pages': [{
+                    'page_number': 1,
+                    'text': extracted_text,
+                    'confidence': confidence_score
+                }],
+                'text_blocks': []
+            }
+            
+            serializer = OCRResultSerializer(ocr_result)
+            return Response(serializer.data)
+            
+        except Exception as e:
+            # Create failed processing record
+            DocumentProcess.objects.create(
+                tenant=document.tenant,
+                document=document,
+                process_type='OCR',
+                status='FAILED',
+                error_message=str(e)
+            )
+            
+            return Response(
+                {'error': f'OCR extraction failed: {str(e)}'},
+                status=status.HTTP_500_INTERNAL_SERVER_ERROR
+            )
+    
+    @action(detail=True, methods=['post'])
+    def request_signature(self, request, pk=None):
+        """Initiate e-signature workflow for document."""
+        document = self.get_object()
+        
+        # Check if user can request signatures
+        if not document.user_has_access(request.user, 'EDIT'):
+            raise DRFPermissionDenied("You don't have permission to request signatures for this document")
+        
+        serializer = ESignatureRequestSerializer(
+            data=request.data,
+            context={'request': request}
+        )
+        
+        if serializer.is_valid():
+            signature_request = serializer.save(document=document)
+            
+            # Create audit log
+            DocumentAuditLog.objects.create(
+                tenant=document.tenant,
+                document=document,
+                user=request.user,
+                action='SIGN',
+                details=f'E-signature request created: {signature_request.title}',
+                ip_address=self.get_client_ip(),
+                user_agent=request.META.get('HTTP_USER_AGENT', '')
+            )
+            
+            return Response(serializer.data, status=status.HTTP_201_CREATED)
+        
+        return Response(serializer.errors, status=status.HTTP_400_BAD_REQUEST)
+    
+    @action(detail=False, methods=['post'])
+    def bulk_upload(self, request):
+        """Bulk document upload with processing."""
+        serializer = BulkDocumentUploadSerializer(
+            data=request.data,
+            context={'request': request}
+        )
+        
+        if serializer.is_valid():
+            results = serializer.save()
+            
+            # Create audit log for bulk operation
+            DocumentAuditLog.objects.create(
+                tenant=request.user.tenant,
+                document=None,  # Bulk operation doesn't have a single document
+                user=request.user,
+                action='UPLOAD',
+                details=f'Bulk upload completed: {results["total_files"]} files processed, '
+                       f'{len(results["successful_uploads"])} successful, '
+                       f'{len(results["failed_uploads"])} failed',
+                ip_address=self.get_client_ip(),
+                user_agent=request.META.get('HTTP_USER_AGENT', ''),
+                metadata={
+                    'bulk_operation': True,
+                    'job_id': results['processing_job_id'],
+                    'results': results
+                }
+            )
+            
+            return Response(results, status=status.HTTP_201_CREATED)
+        
+        return Response(serializer.errors, status=status.HTTP_400_BAD_REQUEST)
+    
+    @action(detail=True, methods=['get'])
+    def generate_from_template(self, request, pk=None):
+        """Generate document from template (moved to template viewset but kept for compatibility)."""
+        return Response(
+            {
+                'message': 'This endpoint has been moved to /api/templates/{id}/generate/',
+                'redirect_url': '/api/templates/'
+            },
+            status=status.HTTP_301_MOVED_PERMANENTLY
+        )
+    
     @action(detail=False, methods=['get'])
     def expiring_soon(self, request):
         """Get documents that are expiring soon."""
@@ -734,30 +1049,202 @@ class DocumentTemplateViewSet(TenantQuerysetMixin, viewsets.ModelViewSet):
         return queryset.select_related('category', 'created_by')
     
     @action(detail=True, methods=['post'])
-    def generate(self, request, pk=None):
-        """Generate document from template."""
+    def create_template(self, request, pk=None):
+        """Create a new template from existing document."""
+        # This would typically be a separate endpoint, but including for completeness
+        return Response({
+            'message': 'Use POST /api/templates/ to create new templates'
+        }, status=status.HTTP_200_OK)
+    
+    @action(detail=True, methods=['get'])
+    def preview_template(self, request, pk=None):
+        """Preview template with sample data."""
+        template = self.get_object()
+        
+        if not template.can_generate:
+            return Response(
+                {'error': 'Template is not active or you do not have permission to use it'},
+                status=status.HTTP_403_FORBIDDEN
+            )
+        
+        # Get template variables
+        try:
+            from .services import TemplateService
+            template_service = TemplateService()
+            variables = template_service.extract_variables(template)
+            
+            # Generate sample data
+            sample_data = {}
+            for var in variables:
+                if var['type'] == 'text':
+                    sample_data[var['name']] = f'Sample {var["name"]}'
+                elif var['type'] == 'date':
+                    sample_data[var['name']] = timezone.now().strftime('%Y-%m-%d')
+                elif var['type'] == 'number':
+                    sample_data[var['name']] = '123'
+                else:
+                    sample_data[var['name']] = f'[{var["name"]}]'
+            
+            # Generate preview
+            preview_content = template_service.render_template(template, sample_data, preview_mode=True)
+            
+            return Response({
+                'template_id': template.id,
+                'template_name': template.name,
+                'variables': variables,
+                'sample_data': sample_data,
+                'preview_content': preview_content,
+                'output_format': template.output_format
+            })
+            
+        except Exception as e:
+            return Response(
+                {'error': f'Failed to generate preview: {str(e)}'},
+                status=status.HTTP_500_INTERNAL_SERVER_ERROR
+            )
+    
+    @action(detail=True, methods=['post'])
+    def generate_document(self, request, pk=None):
+        """Generate document from template with provided data."""
         template = self.get_object()
         data = request.data.get('data', {})
         title = request.data.get('title', f'Generated from {template.name}')
+        category_id = request.data.get('category')
+        folder_id = request.data.get('folder')
+        
+        if not template.is_active:
+            return Response(
+                {'error': 'Template is not active'},
+                status=status.HTTP_400_BAD_REQUEST
+            )
+        
+        # Check permissions
+        user = request.user
+        if not (user.has_tenant_permission('use_templates') or template.created_by == user):
+            return Response(
+                {'error': 'You do not have permission to use this template'},
+                status=status.HTTP_403_FORBIDDEN
+            )
         
         try:
-            # Generate document
-            generated_content = template.generate_document(
-                data=data,
+            # Validate and get category
+            category = template.category  # Default to template's category
+            if category_id:
+                try:
+                    category = DocumentCategory.objects.get(
+                        id=category_id,
+                        tenant=user.tenant
+                    )
+                except DocumentCategory.DoesNotExist:
+                    return Response(
+                        {'error': 'Category not found'},
+                        status=status.HTTP_400_BAD_REQUEST
+                    )
+            
+            # Validate folder if provided
+            folder = None
+            if folder_id:
+                try:
+                    folder = DocumentFolder.objects.get(
+                        id=folder_id,
+                        tenant=user.tenant
+                    )
+                except DocumentFolder.DoesNotExist:
+                    return Response(
+                        {'error': 'Folder not found'},
+                        status=status.HTTP_400_BAD_REQUEST
+                    )
+            
+            # Generate document using template service
+            from .services import TemplateService
+            template_service = TemplateService()
+            
+            # Render template with provided data
+            generated_content = template_service.render_template(template, data)
+            
+            # Create document from generated content
+            from django.core.files.base import ContentFile
+            
+            # Determine file extension based on output format
+            file_extension = template.output_format.lower()
+            if file_extension == 'pdf':
+                content_type = 'application/pdf'
+            elif file_extension == 'docx':
+                content_type = 'application/vnd.openxmlformats-officedocument.wordprocessingml.document'
+            else:
+                content_type = 'text/html'
+            
+            filename = f"{title}.{file_extension}"
+            file_content = ContentFile(generated_content, name=filename)
+            
+            # Create document
+            document = Document.objects.create(
                 title=title,
-                uploaded_by=request.user
+                description=f'Generated from template: {template.name}',
+                category=category,
+                folder=folder,
+                file=file_content,
+                file_name=filename,
+                file_size=len(generated_content),
+                file_type=content_type,
+                uploaded_by=user,
+                tenant=user.tenant,
+                metadata={
+                    'generated_from_template': True,
+                    'template_id': str(template.id),
+                    'template_name': template.name,
+                    'generation_data': data,
+                    'generated_at': timezone.now().isoformat()
+                }
             )
+            
+            # Update template usage count
+            template.usage_count += 1
+            template.save(update_fields=['usage_count'])
+            
+            # Create audit log
+            DocumentAuditLog.objects.create(
+                tenant=document.tenant,
+                document=document,
+                user=user,
+                action='UPLOAD',
+                details=f'Document generated from template "{template.name}"',
+                ip_address=self.get_client_ip() if hasattr(self, 'get_client_ip') else '',
+                user_agent=request.META.get('HTTP_USER_AGENT', ''),
+                metadata={
+                    'template_generation': True,
+                    'template_id': str(template.id)
+                }
+            )
+            
+            # Return document data
+            from .serializers import DocumentSerializer
+            document_serializer = DocumentSerializer(document, context={'request': request})
             
             return Response({
                 'message': 'Document generated successfully',
-                'title': title
-            })
-        
+                'document': document_serializer.data,
+                'template': {
+                    'id': template.id,
+                    'name': template.name,
+                    'usage_count': template.usage_count
+                }
+            }, status=status.HTTP_201_CREATED)
+            
         except Exception as e:
             return Response(
                 {'error': f'Failed to generate document: {str(e)}'},
                 status=status.HTTP_500_INTERNAL_SERVER_ERROR
             )
+    
+    def get_client_ip(self):
+        """Get client IP address from request."""
+        x_forwarded_for = self.request.META.get('HTTP_X_FORWARDED_FOR')
+        if x_forwarded_for:
+            ip = x_forwarded_for.split(',')[0]
+        else:
+            ip = self.request.META.get('REMOTE_ADDR', '')
+        return ip
 
 
 class DocumentPermissionViewSet(TenantQuerysetMixin, viewsets.ModelViewSet):

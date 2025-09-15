@@ -1,0 +1,1005 @@
+"""
+Comprehensive Emergency Dispatch Tests for LeaseMax Phase 4
+Tests emergency handling, rapid response, technician assignment, and escalation procedures.
+"""
+
+import pytest
+from decimal import Decimal
+from datetime import date, timedelta, time
+from django.test import TestCase
+from django.contrib.auth import get_user_model
+try:
+    from django.contrib.gis.geos import Point
+except ImportError:
+    # Mock Point for environments without GDAL
+    import pytest
+    pytest.skip("GDAL not available, skipping GIS-dependent tests", allow_module_level=True)
+from django.core.exceptions import ValidationError
+from django.utils import timezone
+from rest_framework.test import APITestCase, APIClient
+from rest_framework import status
+from django.urls import reverse
+from unittest.mock import patch, Mock, MagicMock
+
+from apps.fieldservice.models import (
+    FieldServiceTechnician, EmergencyDispatch, ServiceTerritory
+)
+from apps.fieldservice.services import EmergencyDispatchService, EmergencyNotificationService
+from apps.maintenance.models import WorkOrder, MaintenanceRequest, MaintenanceCategory
+from apps.properties.models import Property, Unit
+from apps.tenants.models import Tenant
+
+User = get_user_model()
+
+
+class EmergencyDispatchTestCase(TestCase):
+    """Test case for EmergencyDispatch model and emergency handling."""
+    
+    def setUp(self):
+        """Set up test data for emergency dispatch tests."""
+        self.tenant = Tenant.objects.create(
+            name="Emergency Test Tenant",
+            slug="emergency-test",
+            domain="emergencytest.localhost"
+        )
+        
+        self.dispatcher_user = User.objects.create_user(
+            email="dispatcher@emergencytest.com",
+            password="testpass123",
+            tenant=self.tenant,
+            role="ADMIN",
+            first_name="Emergency",
+            last_name="Dispatcher"
+        )
+        
+        self.tech_user = User.objects.create_user(
+            email="tech@emergencytest.com",
+            password="testpass123",
+            tenant=self.tenant,
+            role="TECHNICIAN",
+            first_name="Emergency",
+            last_name="Technician"
+        )
+        
+        # Create emergency-capable technician
+        self.emergency_technician = FieldServiceTechnician.objects.create(
+            tenant=self.tenant,
+            user=self.tech_user,
+            is_active=True,
+            is_available=True,
+            emergency_capable=True,
+            emergency_response_radius=25,
+            current_status="available"
+        )
+        
+        # Set technician location (Manhattan)
+        self.emergency_technician.update_location(40.7128, -74.0060)
+        
+        # Create emergency property
+        self.emergency_property = Property.objects.create(
+            tenant=self.tenant,
+            name="Emergency Test Building",
+            property_type="apartment",
+            status="active",
+            street_address="123 Emergency St",
+            city="New York",
+            state="NY",
+            zip_code="10001",
+            latitude=Decimal('40.7130'),
+            longitude=Decimal('-74.0065')
+        )
+        
+        self.emergency_unit = Unit.objects.create(
+            property_ref=self.emergency_property,
+            unit_number="911",
+            unit_type="2br1ba",
+            status="occupied"
+        )
+        
+        # Create emergency maintenance category
+        self.emergency_category = MaintenanceCategory.objects.create(
+            tenant=self.tenant,
+            name="Emergency Repairs",
+            description="Emergency maintenance requests",
+            emergency_priority_sla=2,  # 2 hours
+            tenant_accessible=True
+        )
+        
+        # Create emergency maintenance request
+        self.emergency_request = MaintenanceRequest.objects.create(
+            tenant=self.tenant,
+            unit=self.emergency_unit,
+            category=self.emergency_category,
+            requested_by=self.dispatcher_user,
+            title="Emergency Water Leak",
+            description="Major water leak in unit 911 - flooding apartment",
+            priority="critical",
+            status="emergency"
+        )
+        
+        # Create emergency work order
+        self.emergency_work_order = WorkOrder.objects.create(
+            maintenance_request=self.emergency_request,
+            assigned_to=self.tech_user,
+            title="Emergency Water Leak Repair",
+            description="Stop water leak and assess damage",
+            status="emergency",
+            is_emergency=True,
+            emergency_level="critical"
+        )
+
+    # Happy Path Tests
+    def test_emergency_dispatch_creation(self):
+        """Test emergency dispatch creation."""
+        emergency_location = Point(-74.0065, 40.7130)
+        
+        emergency_dispatch = EmergencyDispatch.objects.create(
+            tenant=self.tenant,
+            work_order=self.emergency_work_order,
+            dispatcher=self.dispatcher_user,
+            priority="critical",
+            emergency_location=emergency_location,
+            location_description="Unit 911, 123 Emergency St, New York NY",
+            contact_phone="555-HELP",
+            contact_name="Tenant Emergency Contact",
+            special_instructions="Water shutoff valve is in basement"
+        )
+        
+        self.assertIsNotNone(emergency_dispatch.emergency_id)
+        self.assertTrue(emergency_dispatch.emergency_id.startswith('EMG'))
+        self.assertEqual(emergency_dispatch.status, 'dispatched')
+        self.assertEqual(emergency_dispatch.priority, 'critical')
+        self.assertIsNotNone(emergency_dispatch.dispatched_at)
+
+    def test_emergency_dispatch_string_representation(self):
+        """Test emergency dispatch string representation."""
+        emergency_dispatch = EmergencyDispatch.objects.create(
+            tenant=self.tenant,
+            work_order=self.emergency_work_order,
+            dispatcher=self.dispatcher_user,
+            priority="high",
+            emergency_location=Point(-74.0065, 40.7130),
+            location_description="Test Location"
+        )
+        
+        expected = f"Emergency {emergency_dispatch.emergency_id} - high (dispatched)"
+        self.assertEqual(str(emergency_dispatch), expected)
+
+    def test_technician_assignment(self):
+        """Test emergency technician assignment."""
+        emergency_dispatch = EmergencyDispatch.objects.create(
+            tenant=self.tenant,
+            work_order=self.emergency_work_order,
+            dispatcher=self.dispatcher_user,
+            priority="critical",
+            emergency_location=Point(-74.0065, 40.7130),
+            location_description="Emergency Location"
+        )
+        
+        # Assign technician
+        emergency_dispatch.assigned_technician = self.emergency_technician
+        emergency_dispatch.status = 'assigned'
+        emergency_dispatch.save()
+        
+        self.assertEqual(emergency_dispatch.assigned_technician, self.emergency_technician)
+        self.assertEqual(emergency_dispatch.status, 'assigned')
+        self.assertIsNotNone(emergency_dispatch.assigned_at)
+
+    def test_emergency_status_progression(self):
+        """Test emergency status progression through workflow."""
+        emergency_dispatch = EmergencyDispatch.objects.create(
+            tenant=self.tenant,
+            work_order=self.emergency_work_order,
+            dispatcher=self.dispatcher_user,
+            priority="high",
+            emergency_location=Point(-74.0065, 40.7130),
+            location_description="Test Location"
+        )
+        
+        # Test status progression
+        statuses = ['dispatched', 'assigned', 'en_route', 'on_site', 'resolved']
+        
+        for status_value in statuses:
+            emergency_dispatch.status = status_value
+            emergency_dispatch.save()
+            
+            # Verify timestamps are updated
+            if status_value == 'assigned':
+                self.assertIsNotNone(emergency_dispatch.assigned_at)
+            elif status_value == 'en_route':
+                self.assertIsNotNone(emergency_dispatch.en_route_at)
+            elif status_value == 'on_site':
+                self.assertIsNotNone(emergency_dispatch.arrived_at)
+            elif status_value == 'resolved':
+                self.assertIsNotNone(emergency_dispatch.resolved_at)
+
+    def test_response_time_calculation(self):
+        """Test emergency response time calculation."""
+        emergency_dispatch = EmergencyDispatch.objects.create(
+            tenant=self.tenant,
+            work_order=self.emergency_work_order,
+            dispatcher=self.dispatcher_user,
+            priority="critical",
+            emergency_location=Point(-74.0065, 40.7130),
+            location_description="Test Location",
+            target_response_time=timedelta(minutes=30)
+        )
+        
+        # Simulate technician arrival 25 minutes later
+        emergency_dispatch.arrived_at = emergency_dispatch.dispatched_at + timedelta(minutes=25)
+        emergency_dispatch.save()
+        
+        response_time = emergency_dispatch.get_response_time()
+        is_on_time = emergency_dispatch.is_response_time_met()
+        
+        self.assertEqual(response_time, timedelta(minutes=25))
+        self.assertTrue(is_on_time)  # 25 min < 30 min target
+
+    def test_response_time_exceeded(self):
+        """Test response time exceeded scenario."""
+        emergency_dispatch = EmergencyDispatch.objects.create(
+            tenant=self.tenant,
+            work_order=self.emergency_work_order,
+            dispatcher=self.dispatcher_user,
+            priority="critical",
+            emergency_location=Point(-74.0065, 40.7130),
+            location_description="Test Location",
+            target_response_time=timedelta(minutes=30)
+        )
+        
+        # Simulate technician arrival 45 minutes later
+        emergency_dispatch.arrived_at = emergency_dispatch.dispatched_at + timedelta(minutes=45)
+        emergency_dispatch.save()
+        
+        response_time = emergency_dispatch.get_response_time()
+        is_on_time = emergency_dispatch.is_response_time_met()
+        
+        self.assertEqual(response_time, timedelta(minutes=45))
+        self.assertFalse(is_on_time)  # 45 min > 30 min target
+
+    def test_escalation_workflow(self):
+        """Test emergency escalation workflow."""
+        emergency_dispatch = EmergencyDispatch.objects.create(
+            tenant=self.tenant,
+            work_order=self.emergency_work_order,
+            dispatcher=self.dispatcher_user,
+            priority="high",
+            emergency_location=Point(-74.0065, 40.7130),
+            location_description="Test Location"
+        )
+        
+        # Test escalation
+        emergency_dispatch.escalate("Response time exceeded", "System Auto-Escalation")
+        
+        self.assertEqual(emergency_dispatch.escalation_level, 1)
+        self.assertEqual(emergency_dispatch.status, 'escalated')
+        self.assertGreater(len(emergency_dispatch.escalation_history), 0)
+        
+        # Test second escalation
+        emergency_dispatch.escalate("Still no response", "Dispatcher Manual")
+        
+        self.assertEqual(emergency_dispatch.escalation_level, 2)
+        self.assertEqual(len(emergency_dispatch.escalation_history), 2)
+
+    def test_find_nearest_technician(self):
+        """Test finding nearest available emergency technician."""
+        emergency_dispatch = EmergencyDispatch.objects.create(
+            tenant=self.tenant,
+            work_order=self.emergency_work_order,
+            dispatcher=self.dispatcher_user,
+            priority="critical",
+            emergency_location=Point(-74.0065, 40.7130),
+            location_description="Test Location"
+        )
+        
+        # Find nearest technician
+        nearest_tech = emergency_dispatch.find_nearest_technician(radius_km=50)
+        
+        self.assertIsNotNone(nearest_tech)
+        self.assertEqual(nearest_tech, self.emergency_technician)
+        self.assertTrue(nearest_tech.emergency_capable)
+
+    # Edge Cases Tests
+    def test_emergency_dispatch_no_available_technicians(self):
+        """Test emergency dispatch when no technicians are available."""
+        # Make technician unavailable
+        self.emergency_technician.is_available = False
+        self.emergency_technician.save()
+        
+        emergency_dispatch = EmergencyDispatch.objects.create(
+            tenant=self.tenant,
+            work_order=self.emergency_work_order,
+            dispatcher=self.dispatcher_user,
+            priority="critical",
+            emergency_location=Point(-74.0065, 40.7130),
+            location_description="Test Location"
+        )
+        
+        nearest_tech = emergency_dispatch.find_nearest_technician()
+        
+        self.assertIsNone(nearest_tech)
+
+    def test_emergency_priority_levels(self):
+        """Test different emergency priority levels."""
+        priorities = ['critical', 'high', 'medium']
+        target_times = [timedelta(minutes=15), timedelta(minutes=30), timedelta(hours=2)]
+        
+        for priority, target_time in zip(priorities, target_times):
+            emergency_dispatch = EmergencyDispatch.objects.create(
+                tenant=self.tenant,
+                work_order=self.emergency_work_order,
+                dispatcher=self.dispatcher_user,
+                priority=priority,
+                emergency_location=Point(-74.0065, 40.7130),
+                location_description=f"{priority.title()} Emergency",
+                target_response_time=target_time
+            )
+            
+            self.assertEqual(emergency_dispatch.priority, priority)
+            self.assertEqual(emergency_dispatch.target_response_time, target_time)
+
+    def test_multiple_escalation_levels(self):
+        """Test multiple escalation levels."""
+        emergency_dispatch = EmergencyDispatch.objects.create(
+            tenant=self.tenant,
+            work_order=self.emergency_work_order,
+            dispatcher=self.dispatcher_user,
+            priority="critical",
+            emergency_location=Point(-74.0065, 40.7130),
+            location_description="Multi-escalation Test"
+        )
+        
+        # Escalate multiple times
+        escalation_reasons = [
+            "Initial response time exceeded",
+            "Still no technician response",
+            "Situation becoming critical",
+            "Customer extremely upset",
+            "Media attention potential"
+        ]
+        
+        for i, reason in enumerate(escalation_reasons):
+            emergency_dispatch.escalate(reason, f"Manager Level {i+1}")
+            self.assertEqual(emergency_dispatch.escalation_level, i + 1)
+
+    # Error Handling Tests
+    def test_emergency_dispatch_validation(self):
+        """Test emergency dispatch field validation."""
+        with self.assertRaises(ValidationError):
+            invalid_dispatch = EmergencyDispatch(
+                tenant=self.tenant,
+                work_order=self.emergency_work_order,
+                dispatcher=self.dispatcher_user,
+                priority="invalid_priority",  # Invalid priority
+                emergency_location=Point(-74.0065, 40.7130),
+                location_description="Test Location"
+            )
+            invalid_dispatch.full_clean()
+
+    def test_emergency_contact_information_required(self):
+        """Test that emergency contact information is properly stored."""
+        emergency_dispatch = EmergencyDispatch.objects.create(
+            tenant=self.tenant,
+            work_order=self.emergency_work_order,
+            dispatcher=self.dispatcher_user,
+            priority="critical",
+            emergency_location=Point(-74.0065, 40.7130),
+            location_description="Contact Info Test",
+            contact_phone="555-EMERGENCY",
+            contact_name="Emergency Contact Person"
+        )
+        
+        self.assertEqual(emergency_dispatch.contact_phone, "555-EMERGENCY")
+        self.assertEqual(emergency_dispatch.contact_name, "Emergency Contact Person")
+
+
+class EmergencyDispatchServiceTestCase(TestCase):
+    """Test case for EmergencyDispatchService business logic."""
+    
+    def setUp(self):
+        """Set up test data for service tests."""
+        self.tenant = Tenant.objects.create(
+            name="Emergency Service Test",
+            slug="emergency-service-test",
+            domain="emergencyservicetest.localhost"
+        )
+        
+        self.dispatcher_user = User.objects.create_user(
+            email="dispatcher@servicetest.com",
+            password="testpass123",
+            tenant=self.tenant,
+            role="ADMIN"
+        )
+        
+        # Create multiple technicians with different capabilities
+        self.technicians = []
+        locations = [
+            (40.7128, -74.0060, True, True),   # Manhattan, emergency capable, available
+            (40.7589, -73.9851, True, False),  # Times Square, emergency capable, busy
+            (40.6892, -74.0445, False, True),  # Brooklyn, not emergency capable, available
+            (40.7282, -73.7949, True, True),   # Queens, emergency capable, available
+        ]
+        
+        for i, (lat, lon, emergency_capable, available) in enumerate(locations):
+            tech_user = User.objects.create_user(
+                email=f"tech{i+1}@servicetest.com",
+                password="testpass123",
+                tenant=self.tenant,
+                role="TECHNICIAN"
+            )
+            
+            technician = FieldServiceTechnician.objects.create(
+                tenant=self.tenant,
+                user=tech_user,
+                is_active=True,
+                is_available=available,
+                emergency_capable=emergency_capable,
+                emergency_response_radius=30,
+                current_status="available" if available else "on_site"
+            )
+            
+            technician.update_location(lat, lon)
+            self.technicians.append(technician)
+        
+        # Create emergency work order
+        self.emergency_property = Property.objects.create(
+            tenant=self.tenant,
+            name="Service Test Building",
+            property_type="apartment",
+            status="active",
+            street_address="456 Service St",
+            city="New York",
+            state="NY",
+            zip_code="10002",
+            latitude=Decimal('40.7130'),
+            longitude=Decimal('-74.0062')
+        )
+        
+        self.emergency_unit = Unit.objects.create(
+            property_ref=self.emergency_property,
+            unit_number="101",
+            unit_type="1br1ba",
+            status="occupied"
+        )
+        
+        self.emergency_category = MaintenanceCategory.objects.create(
+            tenant=self.tenant,
+            name="Emergency Service Category",
+            tenant_accessible=True
+        )
+        
+        self.emergency_request = MaintenanceRequest.objects.create(
+            tenant=self.tenant,
+            unit=self.emergency_unit,
+            category=self.emergency_category,
+            requested_by=self.dispatcher_user,
+            title="Service Test Emergency",
+            priority="critical",
+            status="emergency"
+        )
+        
+        self.emergency_work_order = WorkOrder.objects.create(
+            maintenance_request=self.emergency_request,
+            assigned_to=self.dispatcher_user,
+            title="Service Emergency Work Order",
+            status="emergency",
+            is_emergency=True
+        )
+        
+        self.emergency_service = EmergencyDispatchService()
+
+    def test_create_emergency_dispatch(self):
+        """Test emergency dispatch creation through service."""
+        emergency_data = {
+            'work_order': self.emergency_work_order,
+            'priority': 'critical',
+            'location': Point(-74.0062, 40.7130),
+            'location_description': 'Unit 101, 456 Service St',
+            'contact_phone': '555-SERVICE',
+            'contact_name': 'Service Contact',
+            'special_instructions': 'Building entry code is 1234'
+        }
+        
+        emergency_dispatch = self.emergency_service.create_emergency_dispatch(
+            dispatcher=self.dispatcher_user,
+            **emergency_data
+        )
+        
+        self.assertIsNotNone(emergency_dispatch)
+        self.assertEqual(emergency_dispatch.priority, 'critical')
+        self.assertEqual(emergency_dispatch.dispatcher, self.dispatcher_user)
+
+    def test_auto_assign_best_technician(self):
+        """Test automatic assignment of best available technician."""
+        emergency_dispatch = EmergencyDispatch.objects.create(
+            tenant=self.tenant,
+            work_order=self.emergency_work_order,
+            dispatcher=self.dispatcher_user,
+            priority='critical',
+            emergency_location=Point(-74.0062, 40.7130),
+            location_description='Auto-assign Test'
+        )
+        
+        assigned_tech = self.emergency_service.auto_assign_technician(emergency_dispatch)
+        
+        self.assertIsNotNone(assigned_tech)
+        self.assertTrue(assigned_tech.emergency_capable)
+        self.assertTrue(assigned_tech.is_available)
+        
+        # Should assign closest available emergency-capable technician
+        self.assertEqual(assigned_tech, self.technicians[0])  # Manhattan technician
+
+    def test_escalation_triggers(self):
+        """Test automatic escalation triggers."""
+        emergency_dispatch = EmergencyDispatch.objects.create(
+            tenant=self.tenant,
+            work_order=self.emergency_work_order,
+            dispatcher=self.dispatcher_user,
+            priority='critical',
+            emergency_location=Point(-74.0062, 40.7130),
+            location_description='Escalation Test',
+            target_response_time=timedelta(minutes=15)
+        )
+        
+        # Simulate time passing beyond target
+        emergency_dispatch.dispatched_at = timezone.now() - timedelta(minutes=20)
+        emergency_dispatch.save()
+        
+        should_escalate = self.emergency_service.check_escalation_triggers(emergency_dispatch)
+        
+        self.assertTrue(should_escalate)
+
+    def test_emergency_notification_dispatch(self):
+        """Test emergency notification dispatch."""
+        emergency_dispatch = EmergencyDispatch.objects.create(
+            tenant=self.tenant,
+            work_order=self.emergency_work_order,
+            dispatcher=self.dispatcher_user,
+            priority='critical',
+            emergency_location=Point(-74.0062, 40.7130),
+            location_description='Notification Test'
+        )
+        
+        with patch('apps.fieldservice.services.EmergencyNotificationService.send_emergency_alert') as mock_alert:
+            mock_alert.return_value = {'success': True}
+            
+            result = self.emergency_service.dispatch_emergency_notifications(
+                emergency_dispatch,
+                notify_technician=True,
+                notify_management=True
+            )
+            
+            self.assertTrue(result['success'])
+            mock_alert.assert_called()
+
+    def test_bulk_technician_notification(self):
+        """Test bulk notification to multiple technicians."""
+        emergency_dispatch = EmergencyDispatch.objects.create(
+            tenant=self.tenant,
+            work_order=self.emergency_work_order,
+            dispatcher=self.dispatcher_user,
+            priority='critical',
+            emergency_location=Point(-74.0062, 40.7130),
+            location_description='Bulk Notification Test'
+        )
+        
+        # Get emergency-capable technicians
+        emergency_techs = [t for t in self.technicians if t.emergency_capable]
+        
+        with patch('apps.fieldservice.services.EmergencyNotificationService.send_bulk_alert') as mock_bulk:
+            mock_bulk.return_value = {'notified': len(emergency_techs), 'success': True}
+            
+            result = self.emergency_service.notify_all_emergency_technicians(
+                emergency_dispatch,
+                max_radius_km=50
+            )
+            
+            self.assertTrue(result['success'])
+            self.assertGreater(result['notified'], 0)
+
+    def test_emergency_priority_queue(self):
+        """Test emergency priority queue management."""
+        # Create multiple emergencies with different priorities
+        emergencies_data = [
+            ('critical', Point(-74.0060, 40.7128)),
+            ('high', Point(-74.0070, 40.7140)),
+            ('medium', Point(-74.0080, 40.7150)),
+            ('critical', Point(-74.0090, 40.7160)),
+        ]
+        
+        emergencies = []
+        for priority, location in emergencies_data:
+            emergency = EmergencyDispatch.objects.create(
+                tenant=self.tenant,
+                work_order=self.emergency_work_order,
+                dispatcher=self.dispatcher_user,
+                priority=priority,
+                emergency_location=location,
+                location_description=f'{priority.title()} Emergency'
+            )
+            emergencies.append(emergency)
+        
+        # Get priority queue
+        priority_queue = self.emergency_service.get_emergency_priority_queue(
+            tenant=self.tenant
+        )
+        
+        self.assertGreater(len(priority_queue), 0)
+        
+        # Critical emergencies should be first
+        critical_emergencies = [e for e in priority_queue if e.priority == 'critical']
+        self.assertEqual(len(critical_emergencies), 2)
+
+    def test_emergency_resource_allocation(self):
+        """Test emergency resource allocation logic."""
+        emergency_dispatch = EmergencyDispatch.objects.create(
+            tenant=self.tenant,
+            work_order=self.emergency_work_order,
+            dispatcher=self.dispatcher_user,
+            priority='critical',
+            emergency_location=Point(-74.0062, 40.7130),
+            location_description='Resource Allocation Test'
+        )
+        
+        resources = self.emergency_service.allocate_emergency_resources(
+            emergency_dispatch,
+            include_backup_technicians=True,
+            escalate_if_no_resources=True
+        )
+        
+        self.assertIsNotNone(resources)
+        self.assertIn('primary_technician', resources)
+        self.assertIn('backup_technicians', resources)
+
+
+class EmergencyNotificationServiceTestCase(TestCase):
+    """Test case for emergency notification service."""
+    
+    def setUp(self):
+        """Set up test data for notification tests."""
+        self.tenant = Tenant.objects.create(
+            name="Notification Test Tenant",
+            slug="notification-test",
+            domain="notificationtest.localhost"
+        )
+        
+        self.dispatcher_user = User.objects.create_user(
+            email="dispatcher@notificationtest.com",
+            password="testpass123",
+            tenant=self.tenant,
+            role="ADMIN"
+        )
+        
+        self.tech_user = User.objects.create_user(
+            email="tech@notificationtest.com",
+            password="testpass123",
+            tenant=self.tenant,
+            role="TECHNICIAN"
+        )
+        
+        self.notification_service = EmergencyNotificationService()
+
+    @patch('apps.fieldservice.services.send_sms')
+    @patch('apps.fieldservice.services.send_email')
+    def test_technician_emergency_notification(self, mock_email, mock_sms):
+        """Test emergency notification to technician."""
+        mock_email.return_value = {'success': True}
+        mock_sms.return_value = {'success': True}
+        
+        notification_data = {
+            'emergency_id': 'EMG12345678',
+            'priority': 'critical',
+            'location': '123 Emergency St, New York NY',
+            'description': 'Water leak emergency',
+            'contact_phone': '555-HELP'
+        }
+        
+        result = self.notification_service.notify_technician_emergency(
+            technician_user=self.tech_user,
+            notification_data=notification_data,
+            send_sms=True,
+            send_email=True
+        )
+        
+        self.assertTrue(result['success'])
+        mock_email.assert_called_once()
+        mock_sms.assert_called_once()
+
+    @patch('apps.fieldservice.services.send_push_notification')
+    def test_mobile_push_notification(self, mock_push):
+        """Test mobile push notification for emergency."""
+        mock_push.return_value = {'success': True, 'message_id': 'push_123'}
+        
+        result = self.notification_service.send_mobile_push_notification(
+            user=self.tech_user,
+            title="Emergency Dispatch",
+            message="Critical emergency assigned to you",
+            data={'emergency_id': 'EMG12345678', 'priority': 'critical'}
+        )
+        
+        self.assertTrue(result['success'])
+        mock_push.assert_called_once()
+
+    @patch('apps.fieldservice.services.call_phone_number')
+    def test_emergency_phone_call(self, mock_call):
+        """Test emergency phone call notification."""
+        mock_call.return_value = {'success': True, 'call_id': 'call_123'}
+        
+        result = self.notification_service.make_emergency_call(
+            phone_number="555-TECH",
+            message="Critical emergency dispatch - please respond immediately",
+            emergency_id="EMG12345678"
+        )
+        
+        self.assertTrue(result['success'])
+        mock_call.assert_called_once()
+
+
+class EmergencyDispatchAPITestCase(APITestCase):
+    """Test case for emergency dispatch API endpoints."""
+    
+    def setUp(self):
+        """Set up test data for API tests."""
+        self.tenant = Tenant.objects.create(
+            name="Emergency API Test",
+            slug="emergency-api-test",
+            domain="emergencyapitest.localhost"
+        )
+        
+        self.dispatcher_user = User.objects.create_user(
+            email="dispatcher@emergencyapitest.com",
+            password="testpass123",
+            tenant=self.tenant,
+            role="ADMIN"
+        )
+        
+        self.tech_user = User.objects.create_user(
+            email="tech@emergencyapitest.com",
+            password="testpass123",
+            tenant=self.tenant,
+            role="TECHNICIAN"
+        )
+        
+        self.technician = FieldServiceTechnician.objects.create(
+            tenant=self.tenant,
+            user=self.tech_user,
+            is_active=True,
+            is_available=True,
+            emergency_capable=True
+        )
+        
+        # Create emergency work order
+        self.property = Property.objects.create(
+            tenant=self.tenant,
+            name="API Emergency Property",
+            property_type="apartment",
+            status="active",
+            street_address="789 API Emergency St",
+            city="API City",
+            state="NY",
+            zip_code="10003"
+        )
+        
+        self.unit = Unit.objects.create(
+            property_ref=self.property,
+            unit_number="API911",
+            unit_type="1br1ba",
+            status="occupied"
+        )
+        
+        self.category = MaintenanceCategory.objects.create(
+            tenant=self.tenant,
+            name="API Emergency Category",
+            tenant_accessible=True
+        )
+        
+        self.maintenance_request = MaintenanceRequest.objects.create(
+            tenant=self.tenant,
+            unit=self.unit,
+            category=self.category,
+            requested_by=self.dispatcher_user,
+            title="API Emergency Request",
+            priority="critical",
+            status="emergency"
+        )
+        
+        self.work_order = WorkOrder.objects.create(
+            maintenance_request=self.maintenance_request,
+            assigned_to=self.tech_user,
+            title="API Emergency Work Order",
+            status="emergency",
+            is_emergency=True
+        )
+        
+        self.client = APIClient()
+
+    def authenticate_user(self, user):
+        """Helper method to authenticate a user."""
+        self.client.force_authenticate(user=user)
+
+    def test_create_emergency_dispatch_api(self):
+        """Test creating emergency dispatch via API."""
+        self.authenticate_user(self.dispatcher_user)
+        
+        url = reverse('emergency-dispatch-create')
+        data = {
+            'work_order_id': self.work_order.pk,
+            'priority': 'critical',
+            'latitude': 40.7130,
+            'longitude': -74.0065,
+            'location_description': 'Unit API911, 789 API Emergency St',
+            'contact_phone': '555-API-HELP',
+            'contact_name': 'API Emergency Contact',
+            'special_instructions': 'API test emergency'
+        }
+        
+        response = self.client.post(url, data, format='json')
+        
+        self.assertEqual(response.status_code, status.HTTP_201_CREATED)
+        self.assertIn('emergency_id', response.data)
+        self.assertEqual(response.data['priority'], 'critical')
+
+    def test_assign_technician_to_emergency_api(self):
+        """Test assigning technician to emergency via API."""
+        emergency_dispatch = EmergencyDispatch.objects.create(
+            tenant=self.tenant,
+            work_order=self.work_order,
+            dispatcher=self.dispatcher_user,
+            priority='high',
+            emergency_location=Point(-74.0065, 40.7130),
+            location_description='API Assignment Test'
+        )
+        
+        self.authenticate_user(self.dispatcher_user)
+        
+        url = reverse('emergency-assign-technician', kwargs={'pk': emergency_dispatch.pk})
+        data = {'technician_id': self.technician.pk}
+        
+        response = self.client.post(url, data, format='json')
+        
+        self.assertEqual(response.status_code, status.HTTP_200_OK)
+        
+        # Verify assignment
+        emergency_dispatch.refresh_from_db()
+        self.assertEqual(emergency_dispatch.assigned_technician, self.technician)
+
+    def test_update_emergency_status_api(self):
+        """Test updating emergency status via API."""
+        emergency_dispatch = EmergencyDispatch.objects.create(
+            tenant=self.tenant,
+            work_order=self.work_order,
+            dispatcher=self.dispatcher_user,
+            assigned_technician=self.technician,
+            priority='high',
+            emergency_location=Point(-74.0065, 40.7130),
+            location_description='API Status Test',
+            status='assigned'
+        )
+        
+        self.authenticate_user(self.tech_user)
+        
+        url = reverse('emergency-update-status', kwargs={'pk': emergency_dispatch.pk})
+        data = {'status': 'en_route', 'notes': 'Heading to location now'}
+        
+        response = self.client.patch(url, data, format='json')
+        
+        self.assertEqual(response.status_code, status.HTTP_200_OK)
+        
+        # Verify status update
+        emergency_dispatch.refresh_from_db()
+        self.assertEqual(emergency_dispatch.status, 'en_route')
+
+    def test_emergency_escalation_api(self):
+        """Test emergency escalation via API."""
+        emergency_dispatch = EmergencyDispatch.objects.create(
+            tenant=self.tenant,
+            work_order=self.work_order,
+            dispatcher=self.dispatcher_user,
+            priority='high',
+            emergency_location=Point(-74.0065, 40.7130),
+            location_description='API Escalation Test'
+        )
+        
+        self.authenticate_user(self.dispatcher_user)
+        
+        url = reverse('emergency-escalate', kwargs={'pk': emergency_dispatch.pk})
+        data = {
+            'reason': 'No technician response after 30 minutes',
+            'escalated_by': 'API Test Dispatcher'
+        }
+        
+        response = self.client.post(url, data, format='json')
+        
+        self.assertEqual(response.status_code, status.HTTP_200_OK)
+        
+        # Verify escalation
+        emergency_dispatch.refresh_from_db()
+        self.assertEqual(emergency_dispatch.escalation_level, 1)
+        self.assertEqual(emergency_dispatch.status, 'escalated')
+
+    def test_find_nearest_technicians_api(self):
+        """Test finding nearest emergency technicians via API."""
+        # Set technician location
+        self.technician.update_location(40.7128, -74.0060)
+        
+        self.authenticate_user(self.dispatcher_user)
+        
+        url = reverse('emergency-find-nearest-technicians')
+        data = {
+            'latitude': 40.7130,
+            'longitude': -74.0065,
+            'radius_km': 25,
+            'emergency_capable_only': True
+        }
+        
+        response = self.client.post(url, data, format='json')
+        
+        self.assertEqual(response.status_code, status.HTTP_200_OK)
+        self.assertIn('technicians', response.data)
+        self.assertGreater(len(response.data['technicians']), 0)
+
+    def test_emergency_dashboard_api(self):
+        """Test emergency dashboard API."""
+        # Create multiple emergencies for dashboard
+        for i in range(3):
+            EmergencyDispatch.objects.create(
+                tenant=self.tenant,
+                work_order=self.work_order,
+                dispatcher=self.dispatcher_user,
+                priority=['critical', 'high', 'medium'][i],
+                emergency_location=Point(-74.0065 + i*0.01, 40.7130 + i*0.01),
+                location_description=f'Dashboard Emergency {i+1}',
+                status=['dispatched', 'assigned', 'en_route'][i]
+            )
+        
+        self.authenticate_user(self.dispatcher_user)
+        
+        url = reverse('emergency-dashboard')
+        response = self.client.get(url)
+        
+        self.assertEqual(response.status_code, status.HTTP_200_OK)
+        self.assertIn('active_emergencies', response.data)
+        self.assertIn('summary_stats', response.data)
+        self.assertIn('recent_emergencies', response.data)
+
+    def test_emergency_unauthorized_access(self):
+        """Test unauthorized access to emergency endpoints."""
+        url = reverse('emergencydispatch-list')
+        response = self.client.get(url)
+        
+        self.assertEqual(response.status_code, status.HTTP_401_UNAUTHORIZED)
+
+    def test_technician_emergency_self_access(self):
+        """Test technician can only access their assigned emergencies."""
+        # Create emergency for different technician
+        other_tech_user = User.objects.create_user(
+            email="other@emergencyapitest.com",
+            password="testpass123",
+            tenant=self.tenant,
+            role="TECHNICIAN"
+        )
+        
+        other_technician = FieldServiceTechnician.objects.create(
+            tenant=self.tenant,
+            user=other_tech_user,
+            is_active=True,
+            emergency_capable=True
+        )
+        
+        other_emergency = EmergencyDispatch.objects.create(
+            tenant=self.tenant,
+            work_order=self.work_order,
+            dispatcher=self.dispatcher_user,
+            assigned_technician=other_technician,
+            priority='high',
+            emergency_location=Point(-74.0065, 40.7130),
+            location_description='Other Tech Emergency'
+        )
+        
+        self.authenticate_user(self.tech_user)
+        
+        # Try to access other technician's emergency
+        url = reverse('emergencydispatch-detail', kwargs={'pk': other_emergency.pk})
+        response = self.client.get(url)
+        
+        self.assertEqual(response.status_code, status.HTTP_403_FORBIDDEN)

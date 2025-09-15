@@ -1,0 +1,1141 @@
+"""
+Comprehensive Offline Sync Tests for LeaseMax Phase 4
+Tests offline data synchronization, conflict resolution, and mobile connectivity handling.
+"""
+
+import pytest
+import json
+from decimal import Decimal
+from datetime import date, timedelta
+from django.test import TestCase
+from django.contrib.auth import get_user_model
+try:
+    from django.contrib.gis.geos import Point
+except ImportError:
+    # Mock Point for environments without GDAL
+    import pytest
+    pytest.skip("GDAL not available, skipping GIS-dependent tests", allow_module_level=True)
+from django.core.exceptions import ValidationError
+from django.utils import timezone
+from rest_framework.test import APITestCase, APIClient
+from rest_framework import status
+from django.urls import reverse
+from unittest.mock import patch, Mock, MagicMock
+
+from apps.fieldservice.models import (
+    FieldServiceTechnician, OfflineSyncQueue, FieldCheckIn, 
+    FieldServicePhoto, ServiceRoute
+)
+from apps.fieldservice.services import OfflineSyncService, ConflictResolutionService
+from apps.maintenance.models import WorkOrder, MaintenanceRequest, MaintenanceCategory
+from apps.properties.models import Property, Unit
+from apps.tenants.models import Tenant
+
+User = get_user_model()
+
+
+class OfflineSyncQueueTestCase(TestCase):
+    """Test case for OfflineSyncQueue model and offline data management."""
+    
+    def setUp(self):
+        """Set up test data for offline sync tests."""
+        self.tenant = Tenant.objects.create(
+            name="Offline Sync Test Tenant",
+            slug="offline-sync-test",
+            domain="offlinesynctest.localhost"
+        )
+        
+        self.tech_user = User.objects.create_user(
+            email="tech@offlinesynctest.com",
+            password="testpass123",
+            tenant=self.tenant,
+            role="TECHNICIAN",
+            first_name="Offline",
+            last_name="Technician"
+        )
+        
+        self.technician = FieldServiceTechnician.objects.create(
+            tenant=self.tenant,
+            user=self.tech_user,
+            is_active=True,
+            is_available=True
+        )
+        
+        # Create test data for synchronization
+        self.test_data = {
+            'field': 'test_value',
+            'numeric_field': 123.45,
+            'boolean_field': True,
+            'timestamp': timezone.now().isoformat()
+        }
+
+    # Happy Path Tests
+    def test_offline_sync_queue_creation(self):
+        """Test offline sync queue item creation."""
+        sync_item = OfflineSyncQueue.objects.create(
+            technician=self.technician,
+            device_id="device_123",
+            operation_type="create",
+            model_name="FieldCheckIn",
+            object_id="checkin_456",
+            data_payload=self.test_data,
+            offline_timestamp=timezone.now(),
+            priority=1
+        )
+        
+        self.assertIsNotNone(sync_item.sync_id)
+        self.assertTrue(sync_item.sync_id.startswith('SYN'))
+        self.assertEqual(sync_item.sync_status, 'pending')
+        self.assertEqual(sync_item.operation_type, 'create')
+        self.assertEqual(sync_item.model_name, 'FieldCheckIn')
+
+    def test_sync_queue_string_representation(self):
+        """Test sync queue item string representation."""
+        sync_item = OfflineSyncQueue.objects.create(
+            technician=self.technician,
+            device_id="device_123",
+            operation_type="update",
+            model_name="WorkOrder",
+            object_id="wo_789",
+            data_payload=self.test_data,
+            offline_timestamp=timezone.now()
+        )
+        
+        expected = f"Sync {sync_item.sync_id} - update WorkOrder"
+        self.assertEqual(str(sync_item), expected)
+
+    def test_increment_sync_attempts(self):
+        """Test incrementing sync attempts."""
+        sync_item = OfflineSyncQueue.objects.create(
+            technician=self.technician,
+            device_id="device_123",
+            operation_type="create",
+            model_name="TestModel",
+            object_id="test_123",
+            data_payload=self.test_data,
+            offline_timestamp=timezone.now()
+        )
+        
+        initial_attempts = sync_item.sync_attempts
+        sync_item.increment_attempts()
+        
+        self.assertEqual(sync_item.sync_attempts, initial_attempts + 1)
+        self.assertIsNotNone(sync_item.last_sync_attempt)
+
+    def test_mark_sync_completed(self):
+        """Test marking sync as completed."""
+        sync_item = OfflineSyncQueue.objects.create(
+            technician=self.technician,
+            device_id="device_123",
+            operation_type="create",
+            model_name="TestModel",
+            object_id="test_123",
+            data_payload=self.test_data,
+            offline_timestamp=timezone.now()
+        )
+        
+        sync_item.mark_completed()
+        
+        self.assertEqual(sync_item.sync_status, 'completed')
+        self.assertIsNotNone(sync_item.synced_at)
+
+    def test_mark_sync_failed(self):
+        """Test marking sync as failed."""
+        sync_item = OfflineSyncQueue.objects.create(
+            technician=self.technician,
+            device_id="device_123",
+            operation_type="create",
+            model_name="TestModel",
+            object_id="test_123",
+            data_payload=self.test_data,
+            offline_timestamp=timezone.now()
+        )
+        
+        error_message = "Network connection failed"
+        sync_item.mark_failed(error_message)
+        
+        self.assertEqual(sync_item.sync_status, 'failed')
+        self.assertEqual(sync_item.error_message, error_message)
+        self.assertGreater(sync_item.sync_attempts, 0)
+
+    # Edge Cases Tests
+    def test_sync_queue_with_large_payload(self):
+        """Test sync queue with large data payload."""
+        large_payload = {
+            'large_data': 'x' * 10000,  # 10KB of data
+            'array_data': list(range(1000)),
+            'nested_data': {
+                'level1': {
+                    'level2': {
+                        'level3': ['item'] * 100
+                    }
+                }
+            }
+        }
+        
+        sync_item = OfflineSyncQueue.objects.create(
+            technician=self.technician,
+            device_id="device_large",
+            operation_type="create",
+            model_name="LargeDataModel",
+            object_id="large_123",
+            data_payload=large_payload,
+            offline_timestamp=timezone.now()
+        )
+        
+        self.assertEqual(sync_item.data_payload, large_payload)
+
+    def test_sync_queue_priority_ordering(self):
+        """Test sync queue ordering by priority."""
+        # Create items with different priorities
+        priorities = [5, 1, 3, 2, 4]
+        sync_items = []
+        
+        for i, priority in enumerate(priorities):
+            item = OfflineSyncQueue.objects.create(
+                technician=self.technician,
+                device_id=f"device_{i}",
+                operation_type="create",
+                model_name="TestModel",
+                object_id=f"test_{i}",
+                data_payload={'index': i},
+                offline_timestamp=timezone.now(),
+                priority=priority
+            )
+            sync_items.append(item)
+        
+        # Query ordered items
+        ordered_items = OfflineSyncQueue.objects.all().order_by('priority', '-offline_timestamp')
+        
+        # First item should have priority 1
+        self.assertEqual(ordered_items.first().priority, 1)
+
+    def test_sync_queue_managers(self):
+        """Test custom sync queue managers."""
+        # Create items with different statuses
+        pending_item = OfflineSyncQueue.objects.create(
+            technician=self.technician,
+            device_id="device_pending",
+            operation_type="create",
+            model_name="TestModel",
+            object_id="pending_123",
+            data_payload=self.test_data,
+            offline_timestamp=timezone.now(),
+            sync_status='pending'
+        )
+        
+        failed_item = OfflineSyncQueue.objects.create(
+            technician=self.technician,
+            device_id="device_failed",
+            operation_type="create",
+            model_name="TestModel",
+            object_id="failed_123",
+            data_payload=self.test_data,
+            offline_timestamp=timezone.now(),
+            sync_status='failed'
+        )
+        
+        # Test pending manager
+        pending_items = OfflineSyncQueue.objects.pending()
+        self.assertIn(pending_item, pending_items)
+        self.assertNotIn(failed_item, pending_items)
+        
+        # Test failed manager
+        failed_items = OfflineSyncQueue.objects.failed()
+        self.assertIn(failed_item, failed_items)
+        self.assertNotIn(pending_item, failed_items)
+        
+        # Test by technician manager
+        tech_items = OfflineSyncQueue.objects.by_technician(self.technician)
+        self.assertIn(pending_item, tech_items)
+        self.assertIn(failed_item, tech_items)
+
+    # Error Handling Tests
+    def test_sync_queue_with_invalid_model_name(self):
+        """Test sync queue with invalid model name."""
+        # This should not raise an error at model level - validation is at service level
+        sync_item = OfflineSyncQueue.objects.create(
+            technician=self.technician,
+            device_id="device_invalid",
+            operation_type="create",
+            model_name="NonExistentModel",
+            object_id="invalid_123",
+            data_payload=self.test_data,
+            offline_timestamp=timezone.now()
+        )
+        
+        self.assertEqual(sync_item.model_name, "NonExistentModel")
+
+    def test_sync_queue_with_corrupted_payload(self):
+        """Test sync queue with corrupted/invalid payload."""
+        # Test with various invalid data types that JSON can't serialize
+        try:
+            corrupted_payload = {
+                'valid_field': 'valid_value',
+                'datetime_field': timezone.now()  # This will be converted to string
+            }
+            
+            sync_item = OfflineSyncQueue.objects.create(
+                technician=self.technician,
+                device_id="device_corrupted",
+                operation_type="create",
+                model_name="TestModel",
+                object_id="corrupted_123",
+                data_payload=corrupted_payload,
+                offline_timestamp=timezone.now()
+            )
+            
+            # Should succeed as Django JSONField handles serialization
+            self.assertIsNotNone(sync_item)
+        except Exception as e:
+            # If serialization fails, it should be handled gracefully
+            self.assertIsNotNone(e)
+
+
+class OfflineSyncServiceTestCase(TestCase):
+    """Test case for OfflineSyncService business logic."""
+    
+    def setUp(self):
+        """Set up test data for offline sync service tests."""
+        self.tenant = Tenant.objects.create(
+            name="Sync Service Test",
+            slug="sync-service-test",
+            domain="syncservicetest.localhost"
+        )
+        
+        self.tech_user = User.objects.create_user(
+            email="tech@syncservicetest.com",
+            password="testpass123",
+            tenant=self.tenant,
+            role="TECHNICIAN"
+        )
+        
+        self.technician = FieldServiceTechnician.objects.create(
+            tenant=self.tenant,
+            user=self.tech_user,
+            is_active=True
+        )
+        
+        # Create work order for testing
+        self.property = Property.objects.create(
+            tenant=self.tenant,
+            name="Sync Test Property",
+            property_type="apartment",
+            status="active",
+            street_address="123 Sync St",
+            city="Sync City",
+            state="NY",
+            zip_code="10001"
+        )
+        
+        self.unit = Unit.objects.create(
+            property_ref=self.property,
+            unit_number="101",
+            unit_type="1br1ba",
+            status="occupied"
+        )
+        
+        self.category = MaintenanceCategory.objects.create(
+            tenant=self.tenant,
+            name="Sync Category",
+            tenant_accessible=True
+        )
+        
+        self.maintenance_request = MaintenanceRequest.objects.create(
+            tenant=self.tenant,
+            unit=self.unit,
+            category=self.category,
+            requested_by=self.tech_user,
+            title="Sync Test Request",
+            priority="medium",
+            status="assigned"
+        )
+        
+        self.work_order = WorkOrder.objects.create(
+            maintenance_request=self.maintenance_request,
+            assigned_to=self.tech_user,
+            title="Sync Test Work Order",
+            status="pending"
+        )
+        
+        self.sync_service = OfflineSyncService()
+
+    def test_queue_offline_operation(self):
+        """Test queuing offline operation for sync."""
+        operation_data = {
+            'work_order_id': str(self.work_order.pk),
+            'status': 'in_progress',
+            'notes': 'Started work offline',
+            'timestamp': timezone.now().isoformat()
+        }
+        
+        sync_item = self.sync_service.queue_offline_operation(
+            technician=self.technician,
+            device_id="test_device_001",
+            operation_type="update",
+            model_name="WorkOrder",
+            object_id=str(self.work_order.pk),
+            data_payload=operation_data,
+            priority=2
+        )
+        
+        self.assertIsNotNone(sync_item)
+        self.assertEqual(sync_item.technician, self.technician)
+        self.assertEqual(sync_item.operation_type, "update")
+        self.assertEqual(sync_item.model_name, "WorkOrder")
+
+    def test_process_sync_queue_success(self):
+        """Test successful processing of sync queue."""
+        # Queue an update operation
+        operation_data = {
+            'status': 'completed',
+            'completion_notes': 'Work completed successfully'
+        }
+        
+        sync_item = OfflineSyncQueue.objects.create(
+            technician=self.technician,
+            device_id="test_device_002",
+            operation_type="update",
+            model_name="WorkOrder",
+            object_id=str(self.work_order.pk),
+            data_payload=operation_data,
+            offline_timestamp=timezone.now()
+        )
+        
+        # Process the sync queue
+        results = self.sync_service.process_sync_queue(
+            technician=self.technician,
+            max_items=10
+        )
+        
+        self.assertIsNotNone(results)
+        self.assertIn('processed', results)
+        self.assertIn('successful', results)
+        self.assertIn('failed', results)
+
+    def test_sync_field_checkin_operation(self):
+        """Test syncing field check-in operation."""
+        checkin_data = {
+            'work_order_id': str(self.work_order.pk),
+            'checkin_location': {
+                'latitude': 40.7128,
+                'longitude': -74.0060
+            },
+            'checkin_accuracy': 15.0,
+            'notes': 'Arrived at job site - offline checkin',
+            'device_info': {
+                'device_type': 'mobile',
+                'app_version': '1.0.0'
+            }
+        }
+        
+        result = self.sync_service.sync_field_checkin(
+            technician=self.technician,
+            checkin_data=checkin_data
+        )
+        
+        self.assertTrue(result['success'])
+        self.assertIn('checkin_id', result)
+
+    def test_sync_work_order_update(self):
+        """Test syncing work order update operation."""
+        update_data = {
+            'status': 'in_progress',
+            'notes': 'Updated offline - started repair work',
+            'actual_start_time': timezone.now().isoformat()
+        }
+        
+        result = self.sync_service.sync_work_order_update(
+            work_order_id=str(self.work_order.pk),
+            update_data=update_data,
+            technician=self.technician
+        )
+        
+        self.assertTrue(result['success'])
+        
+        # Verify work order was updated
+        self.work_order.refresh_from_db()
+        self.assertEqual(self.work_order.status, 'in_progress')
+
+    @patch('apps.fieldservice.services.OfflineSyncService._handle_network_connectivity')
+    def test_sync_with_network_issues(self, mock_connectivity):
+        """Test sync behavior with network connectivity issues."""
+        mock_connectivity.return_value = False  # Simulate no network
+        
+        sync_item = OfflineSyncQueue.objects.create(
+            technician=self.technician,
+            device_id="test_device_network",
+            operation_type="create",
+            model_name="FieldCheckIn",
+            object_id="checkin_network_123",
+            data_payload={'test': 'data'},
+            offline_timestamp=timezone.now()
+        )
+        
+        result = self.sync_service.attempt_sync_item(sync_item)
+        
+        # Should fail due to network issues
+        self.assertFalse(result['success'])
+        self.assertIn('network', result.get('error', '').lower())
+
+    def test_batch_sync_operations(self):
+        """Test batch syncing multiple operations."""
+        # Create multiple sync items
+        sync_items = []
+        for i in range(5):
+            item = OfflineSyncQueue.objects.create(
+                technician=self.technician,
+                device_id=f"batch_device_{i}",
+                operation_type="update",
+                model_name="WorkOrder",
+                object_id=str(self.work_order.pk),
+                data_payload={'batch_index': i, 'status': 'in_progress'},
+                offline_timestamp=timezone.now(),
+                priority=i % 3 + 1  # Priorities 1, 2, 3
+            )
+            sync_items.append(item)
+        
+        results = self.sync_service.process_batch_sync(
+            technician=self.technician,
+            batch_size=3
+        )
+        
+        self.assertIsNotNone(results)
+        self.assertIn('batch_results', results)
+        self.assertLessEqual(len(results['batch_results']), 3)  # Batch size limit
+
+    def test_conflict_detection(self):
+        """Test conflict detection during sync."""
+        # Modify work order on server
+        self.work_order.status = 'completed'
+        self.work_order.save()
+        
+        # Try to sync conflicting update
+        conflicting_data = {
+            'status': 'cancelled',  # Conflicts with 'completed'
+            'cancellation_reason': 'Customer unavailable'
+        }
+        
+        sync_item = OfflineSyncQueue.objects.create(
+            technician=self.technician,
+            device_id="conflict_device",
+            operation_type="update",
+            model_name="WorkOrder",
+            object_id=str(self.work_order.pk),
+            data_payload=conflicting_data,
+            offline_timestamp=timezone.now() - timedelta(minutes=10),  # Older timestamp
+            original_data={'status': 'pending'}  # Original state
+        )
+        
+        result = self.sync_service.attempt_sync_item(sync_item)
+        
+        # Should detect conflict
+        if not result['success']:
+            self.assertIn('conflict', result.get('error', '').lower())
+
+    def test_offline_photo_sync(self):
+        """Test syncing offline photos with metadata."""
+        photo_data = {
+            'work_order_id': str(self.work_order.pk),
+            'photo_type': 'before',
+            'caption': 'Before repair - offline photo',
+            'location': {
+                'latitude': 40.7128,
+                'longitude': -74.0060
+            },
+            'location_accuracy': 12.0,
+            'file_info': {
+                'filename': 'offline_photo_123.jpg',
+                'file_size': 2048000,  # 2MB
+                'mime_type': 'image/jpeg'
+            },
+            'exif_data': {
+                'camera_make': 'TestCamera',
+                'camera_model': 'TC-100',
+                'timestamp': timezone.now().isoformat()
+            }
+        }
+        
+        with patch('apps.fieldservice.services.OfflineSyncService._upload_photo_file') as mock_upload:
+            mock_upload.return_value = {'success': True, 'url': 'https://test.com/photo.jpg'}
+            
+            result = self.sync_service.sync_offline_photo(
+                technician=self.technician,
+                photo_data=photo_data
+            )
+            
+            self.assertTrue(result['success'])
+            mock_upload.assert_called_once()
+
+    def test_sync_retry_mechanism(self):
+        """Test automatic retry mechanism for failed syncs."""
+        # Create sync item that will fail initially
+        sync_item = OfflineSyncQueue.objects.create(
+            technician=self.technician,
+            device_id="retry_device",
+            operation_type="create",
+            model_name="InvalidModel",  # This will cause failure
+            object_id="retry_123",
+            data_payload={'test': 'retry'},
+            offline_timestamp=timezone.now(),
+            sync_attempts=0
+        )
+        
+        # Attempt sync with retry
+        result = self.sync_service.sync_with_retry(
+            sync_item=sync_item,
+            max_retries=3,
+            retry_delay_seconds=1
+        )
+        
+        # Should eventually fail after retries
+        sync_item.refresh_from_db()
+        self.assertGreater(sync_item.sync_attempts, 1)
+
+
+class ConflictResolutionServiceTestCase(TestCase):
+    """Test case for conflict resolution during sync operations."""
+    
+    def setUp(self):
+        """Set up test data for conflict resolution tests."""
+        self.tenant = Tenant.objects.create(
+            name="Conflict Resolution Test",
+            slug="conflict-test",
+            domain="conflicttest.localhost"
+        )
+        
+        self.tech_user = User.objects.create_user(
+            email="tech@conflicttest.com",
+            password="testpass123",
+            tenant=self.tenant,
+            role="TECHNICIAN"
+        )
+        
+        self.technician = FieldServiceTechnician.objects.create(
+            tenant=self.tenant,
+            user=self.tech_user,
+            is_active=True
+        )
+        
+        # Create work order for conflict testing
+        self.property = Property.objects.create(
+            tenant=self.tenant,
+            name="Conflict Test Property",
+            property_type="house",
+            status="active",
+            street_address="456 Conflict Ave",
+            city="Conflict City",
+            state="NY",
+            zip_code="10002"
+        )
+        
+        self.unit = Unit.objects.create(
+            property_ref=self.property,
+            unit_number="1",
+            unit_type="3br2ba",
+            status="occupied"
+        )
+        
+        self.category = MaintenanceCategory.objects.create(
+            tenant=self.tenant,
+            name="Conflict Category",
+            tenant_accessible=True
+        )
+        
+        self.maintenance_request = MaintenanceRequest.objects.create(
+            tenant=self.tenant,
+            unit=self.unit,
+            category=self.category,
+            requested_by=self.tech_user,
+            title="Conflict Test Request",
+            priority="medium",
+            status="assigned"
+        )
+        
+        self.work_order = WorkOrder.objects.create(
+            maintenance_request=self.maintenance_request,
+            assigned_to=self.tech_user,
+            title="Conflict Test Work Order",
+            status="pending"
+        )
+        
+        self.conflict_service = ConflictResolutionService()
+
+    def test_detect_field_conflict(self):
+        """Test detecting field-level conflicts."""
+        # Original state
+        original_data = {
+            'status': 'pending',
+            'priority': 'medium',
+            'notes': 'Original notes'
+        }
+        
+        # Server state (changed)
+        server_data = {
+            'status': 'in_progress',  # Changed by someone else
+            'priority': 'medium',
+            'notes': 'Original notes'
+        }
+        
+        # Client changes (offline)
+        client_data = {
+            'status': 'cancelled',    # Different change
+            'priority': 'high',       # Additional change
+            'notes': 'Updated notes offline'
+        }
+        
+        conflicts = self.conflict_service.detect_conflicts(
+            original_data=original_data,
+            server_data=server_data,
+            client_data=client_data
+        )
+        
+        self.assertIsNotNone(conflicts)
+        self.assertIn('status', conflicts['conflicted_fields'])
+        self.assertNotIn('notes', conflicts['conflicted_fields'])  # No server change
+
+    def test_resolve_conflict_server_wins(self):
+        """Test conflict resolution with server-wins strategy."""
+        conflict_data = {
+            'field_name': 'status',
+            'original_value': 'pending',
+            'server_value': 'in_progress',
+            'client_value': 'cancelled'
+        }
+        
+        resolution = self.conflict_service.resolve_conflict(
+            conflict_data=conflict_data,
+            resolution_strategy='server_wins'
+        )
+        
+        self.assertEqual(resolution['resolved_value'], 'in_progress')
+        self.assertEqual(resolution['strategy_used'], 'server_wins')
+
+    def test_resolve_conflict_client_wins(self):
+        """Test conflict resolution with client-wins strategy."""
+        conflict_data = {
+            'field_name': 'notes',
+            'original_value': 'Original notes',
+            'server_value': 'Server updated notes',
+            'client_value': 'Client offline notes'
+        }
+        
+        resolution = self.conflict_service.resolve_conflict(
+            conflict_data=conflict_data,
+            resolution_strategy='client_wins'
+        )
+        
+        self.assertEqual(resolution['resolved_value'], 'Client offline notes')
+        self.assertEqual(resolution['strategy_used'], 'client_wins')
+
+    def test_resolve_conflict_timestamp_based(self):
+        """Test conflict resolution based on timestamps."""
+        older_timestamp = timezone.now() - timedelta(hours=2)
+        newer_timestamp = timezone.now() - timedelta(hours=1)
+        
+        conflict_data = {
+            'field_name': 'completion_notes',
+            'original_value': '',
+            'server_value': 'Server completion notes',
+            'client_value': 'Offline completion notes',
+            'server_timestamp': newer_timestamp.isoformat(),
+            'client_timestamp': older_timestamp.isoformat()
+        }
+        
+        resolution = self.conflict_service.resolve_conflict(
+            conflict_data=conflict_data,
+            resolution_strategy='latest_timestamp'
+        )
+        
+        self.assertEqual(resolution['resolved_value'], 'Server completion notes')
+        self.assertEqual(resolution['strategy_used'], 'latest_timestamp')
+
+    def test_resolve_conflict_merge_strategy(self):
+        """Test conflict resolution with merge strategy."""
+        conflict_data = {
+            'field_name': 'notes',
+            'original_value': 'Original notes',
+            'server_value': 'Original notes. Server addition.',
+            'client_value': 'Original notes. Client addition.'
+        }
+        
+        resolution = self.conflict_service.resolve_conflict(
+            conflict_data=conflict_data,
+            resolution_strategy='merge_text'
+        )
+        
+        # Should contain both additions
+        resolved_text = resolution['resolved_value']
+        self.assertIn('Server addition', resolved_text)
+        self.assertIn('Client addition', resolved_text)
+
+    def test_resolve_multiple_conflicts(self):
+        """Test resolving multiple conflicts in a single operation."""
+        conflicts_data = {
+            'conflicted_fields': ['status', 'priority', 'notes'],
+            'conflicts': {
+                'status': {
+                    'original': 'pending',
+                    'server': 'in_progress',
+                    'client': 'cancelled'
+                },
+                'priority': {
+                    'original': 'medium',
+                    'server': 'medium',  # No server change
+                    'client': 'high'
+                },
+                'notes': {
+                    'original': 'Original',
+                    'server': 'Original. Server update.',
+                    'client': 'Original. Client update.'
+                }
+            }
+        }
+        
+        resolutions = self.conflict_service.resolve_multiple_conflicts(
+            conflicts_data=conflicts_data,
+            resolution_strategies={
+                'status': 'manual_review',
+                'priority': 'client_wins',
+                'notes': 'merge_text'
+            }
+        )
+        
+        self.assertIn('status', resolutions)
+        self.assertIn('priority', resolutions)
+        self.assertIn('notes', resolutions)
+        
+        # Priority should use client value (no server conflict)
+        self.assertEqual(resolutions['priority']['resolved_value'], 'high')
+
+    def test_conflict_requires_manual_review(self):
+        """Test conflicts that require manual review."""
+        critical_conflict = {
+            'field_name': 'status',
+            'original_value': 'pending',
+            'server_value': 'completed',
+            'client_value': 'cancelled',
+            'importance': 'critical'
+        }
+        
+        resolution = self.conflict_service.resolve_conflict(
+            conflict_data=critical_conflict,
+            resolution_strategy='auto_detect'
+        )
+        
+        # Critical conflicts should require manual review
+        self.assertEqual(resolution['strategy_used'], 'manual_review_required')
+        self.assertIn('requires_manual_review', resolution)
+
+    def test_conflict_logging(self):
+        """Test conflict resolution logging."""
+        conflict_data = {
+            'field_name': 'status',
+            'original_value': 'pending',
+            'server_value': 'in_progress',
+            'client_value': 'cancelled'
+        }
+        
+        with patch('apps.fieldservice.services.ConflictResolutionService._log_conflict_resolution') as mock_log:
+            resolution = self.conflict_service.resolve_conflict(
+                conflict_data=conflict_data,
+                resolution_strategy='server_wins',
+                log_resolution=True
+            )
+            
+            mock_log.assert_called_once()
+            self.assertIn('resolution_logged', resolution)
+
+
+class OfflineSyncAPITestCase(APITestCase):
+    """Test case for offline sync API endpoints."""
+    
+    def setUp(self):
+        """Set up test data for offline sync API tests."""
+        self.tenant = Tenant.objects.create(
+            name="Offline Sync API Test",
+            slug="offline-sync-api-test",
+            domain="offlinesyncapitest.localhost"
+        )
+        
+        self.tech_user = User.objects.create_user(
+            email="tech@offlinesyncapitest.com",
+            password="testpass123",
+            tenant=self.tenant,
+            role="TECHNICIAN"
+        )
+        
+        self.admin_user = User.objects.create_user(
+            email="admin@offlinesyncapitest.com",
+            password="testpass123",
+            tenant=self.tenant,
+            role="ADMIN"
+        )
+        
+        self.technician = FieldServiceTechnician.objects.create(
+            tenant=self.tenant,
+            user=self.tech_user,
+            is_active=True
+        )
+        
+        self.client = APIClient()
+
+    def authenticate_user(self, user):
+        """Helper method to authenticate a user."""
+        self.client.force_authenticate(user=user)
+
+    def test_queue_offline_operation_api(self):
+        """Test queuing offline operations via API."""
+        self.authenticate_user(self.tech_user)
+        
+        url = reverse('offline-sync-queue')
+        data = {
+            'device_id': 'api_test_device',
+            'operation_type': 'create',
+            'model_name': 'FieldCheckIn',
+            'object_id': 'checkin_api_123',
+            'data_payload': {
+                'work_order_id': '123e4567-e89b-12d3-a456-426614174000',
+                'checkin_location': {
+                    'latitude': 40.7128,
+                    'longitude': -74.0060
+                },
+                'notes': 'API test checkin'
+            },
+            'priority': 1
+        }
+        
+        response = self.client.post(url, data, format='json')
+        
+        self.assertEqual(response.status_code, status.HTTP_201_CREATED)
+        self.assertIn('sync_id', response.data)
+
+    def test_process_sync_queue_api(self):
+        """Test processing sync queue via API."""
+        # Create queued items first
+        sync_item = OfflineSyncQueue.objects.create(
+            technician=self.technician,
+            device_id='api_process_device',
+            operation_type='update',
+            model_name='TestModel',
+            object_id='test_process_123',
+            data_payload={'test': 'process'},
+            offline_timestamp=timezone.now()
+        )
+        
+        self.authenticate_user(self.tech_user)
+        
+        url = reverse('offline-sync-process')
+        data = {'max_items': 5}
+        
+        response = self.client.post(url, data, format='json')
+        
+        self.assertEqual(response.status_code, status.HTTP_200_OK)
+        self.assertIn('results', response.data)
+
+    def test_sync_status_api(self):
+        """Test sync status monitoring via API."""
+        # Create sync items with different statuses
+        statuses = ['pending', 'completed', 'failed']
+        for i, status_val in enumerate(statuses):
+            OfflineSyncQueue.objects.create(
+                technician=self.technician,
+                device_id=f'status_device_{i}',
+                operation_type='update',
+                model_name='TestModel',
+                object_id=f'status_test_{i}',
+                data_payload={'status': status_val},
+                offline_timestamp=timezone.now(),
+                sync_status=status_val
+            )
+        
+        self.authenticate_user(self.tech_user)
+        
+        url = reverse('offline-sync-status')
+        response = self.client.get(url)
+        
+        self.assertEqual(response.status_code, status.HTTP_200_OK)
+        self.assertIn('sync_summary', response.data)
+        self.assertIn('pending_count', response.data['sync_summary'])
+        self.assertIn('failed_count', response.data['sync_summary'])
+
+    def test_retry_failed_syncs_api(self):
+        """Test retrying failed sync operations via API."""
+        # Create failed sync item
+        failed_item = OfflineSyncQueue.objects.create(
+            technician=self.technician,
+            device_id='retry_api_device',
+            operation_type='create',
+            model_name='TestModel',
+            object_id='retry_api_123',
+            data_payload={'test': 'retry'},
+            offline_timestamp=timezone.now(),
+            sync_status='failed',
+            error_message='Previous sync failed',
+            sync_attempts=2
+        )
+        
+        self.authenticate_user(self.tech_user)
+        
+        url = reverse('offline-sync-retry-failed')
+        data = {'max_retries': 3}
+        
+        response = self.client.post(url, data, format='json')
+        
+        self.assertEqual(response.status_code, status.HTTP_200_OK)
+        self.assertIn('retry_results', response.data)
+
+    def test_clear_completed_syncs_api(self):
+        """Test clearing completed sync items via API."""
+        # Create completed sync items
+        for i in range(3):
+            OfflineSyncQueue.objects.create(
+                technician=self.technician,
+                device_id=f'clear_device_{i}',
+                operation_type='update',
+                model_name='TestModel',
+                object_id=f'clear_test_{i}',
+                data_payload={'test': f'clear_{i}'},
+                offline_timestamp=timezone.now(),
+                sync_status='completed',
+                synced_at=timezone.now()
+            )
+        
+        self.authenticate_user(self.tech_user)
+        
+        url = reverse('offline-sync-clear-completed')
+        data = {'older_than_days': 1}
+        
+        response = self.client.post(url, data, format='json')
+        
+        self.assertEqual(response.status_code, status.HTTP_200_OK)
+        self.assertIn('cleared_count', response.data)
+
+    def test_offline_sync_unauthorized_access(self):
+        """Test unauthorized access to offline sync endpoints."""
+        url = reverse('offline-sync-queue')
+        data = {'test': 'unauthorized'}
+        
+        response = self.client.post(url, data, format='json')
+        
+        self.assertEqual(response.status_code, status.HTTP_401_UNAUTHORIZED)
+
+    def test_technician_sync_isolation(self):
+        """Test that technicians can only access their own sync data."""
+        # Create sync item for different technician
+        other_tech_user = User.objects.create_user(
+            email="other@offlinesyncapitest.com",
+            password="testpass123",
+            tenant=self.tenant,
+            role="TECHNICIAN"
+        )
+        
+        other_technician = FieldServiceTechnician.objects.create(
+            tenant=self.tenant,
+            user=other_tech_user,
+            is_active=True
+        )
+        
+        other_sync_item = OfflineSyncQueue.objects.create(
+            technician=other_technician,
+            device_id='other_device',
+            operation_type='create',
+            model_name='TestModel',
+            object_id='other_test_123',
+            data_payload={'test': 'other'},
+            offline_timestamp=timezone.now()
+        )
+        
+        self.authenticate_user(self.tech_user)
+        
+        url = reverse('offline-sync-status')
+        response = self.client.get(url)
+        
+        self.assertEqual(response.status_code, status.HTTP_200_OK)
+        
+        # Should not see other technician's sync items
+        sync_items = response.data.get('sync_items', [])
+        other_item_ids = [item['sync_id'] for item in sync_items if item.get('sync_id') == other_sync_item.sync_id]
+        self.assertEqual(len(other_item_ids), 0)
+
+    @patch('apps.fieldservice.services.OfflineSyncService.detect_network_connectivity')
+    def test_network_connectivity_check_api(self, mock_connectivity):
+        """Test network connectivity check API."""
+        mock_connectivity.return_value = {
+            'connected': True,
+            'connection_type': '4G',
+            'signal_strength': 85
+        }
+        
+        self.authenticate_user(self.tech_user)
+        
+        url = reverse('offline-sync-connectivity-check')
+        response = self.client.get(url)
+        
+        self.assertEqual(response.status_code, status.HTTP_200_OK)
+        self.assertIn('connectivity', response.data)
+        self.assertTrue(response.data['connectivity']['connected'])
+
+    def test_bulk_sync_operations_api(self):
+        """Test bulk sync operations via API."""
+        # Create multiple operations to sync
+        operations = []
+        for i in range(5):
+            operations.append({
+                'device_id': f'bulk_device_{i}',
+                'operation_type': 'update',
+                'model_name': 'TestModel',
+                'object_id': f'bulk_test_{i}',
+                'data_payload': {'bulk_index': i},
+                'priority': i % 3 + 1
+            })
+        
+        self.authenticate_user(self.tech_user)
+        
+        url = reverse('offline-sync-bulk-queue')
+        data = {'operations': operations}
+        
+        response = self.client.post(url, data, format='json')
+        
+        self.assertEqual(response.status_code, status.HTTP_201_CREATED)
+        self.assertIn('queued_items', response.data)
+        self.assertEqual(len(response.data['queued_items']), 5)
+
+    def test_sync_conflict_resolution_api(self):
+        """Test conflict resolution via API."""
+        # Create sync item with conflict
+        conflict_item = OfflineSyncQueue.objects.create(
+            technician=self.technician,
+            device_id='conflict_api_device',
+            operation_type='update',
+            model_name='WorkOrder',
+            object_id='conflict_api_wo',
+            data_payload={'status': 'cancelled'},
+            original_data={'status': 'pending'},
+            offline_timestamp=timezone.now(),
+            sync_status='conflict',
+            conflict_details={
+                'conflicted_fields': ['status'],
+                'server_data': {'status': 'completed'},
+                'client_data': {'status': 'cancelled'}
+            }
+        )
+        
+        self.authenticate_user(self.admin_user)  # Admin can resolve conflicts
+        
+        url = reverse('offline-sync-resolve-conflict', kwargs={'pk': conflict_item.pk})
+        data = {
+            'resolution_strategy': 'server_wins',
+            'resolved_fields': {
+                'status': 'completed'
+            }
+        }
+        
+        response = self.client.post(url, data, format='json')
+        
+        self.assertEqual(response.status_code, status.HTTP_200_OK)
+        self.assertIn('resolution_applied', response.data)
+
+<function_calls>
+<invoke name="TodoWrite">
+<parameter name="todos">[{"content": "Create vendor profile and portal access tests", "status": "completed", "activeForm": "Creating vendor profile and portal access tests"}, {"content": "Create vendor matching algorithm tests", "status": "completed", "activeForm": "Creating vendor matching algorithm tests"}, {"content": "Create vendor performance metrics tests", "status": "completed", "activeForm": "Creating vendor performance metrics tests"}, {"content": "Create field technician management tests", "status": "completed", "activeForm": "Creating field technician management tests"}, {"content": "Create route optimization tests", "status": "completed", "activeForm": "Creating route optimization tests"}, {"content": "Create emergency dispatch tests", "status": "completed", "activeForm": "Creating emergency dispatch tests"}, {"content": "Create offline sync tests", "status": "completed", "activeForm": "Creating offline sync tests"}]

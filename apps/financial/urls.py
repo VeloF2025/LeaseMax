@@ -17,7 +17,9 @@ from apps.financial.views import (
     # Billing and Invoicing
     InvoiceViewSet, StatementViewSet, BulkBillingViewSet,
     # Reporting
-    FinancialReportViewSet
+    FinancialReportViewSet,
+    # Phase 3: Advanced Features
+    PaymentRequestViewSet, TreasuryViewSet, CommissionViewSet
 )
 
 app_name = 'financial'
@@ -51,6 +53,11 @@ router.register(r'bulk-billing', BulkBillingViewSet, basename='bulk-billing')
 
 # Reporting
 router.register(r'reports', FinancialReportViewSet, basename='report')
+
+# Phase 3: Advanced Financial Management
+router.register(r'payment-requests', PaymentRequestViewSet, basename='payment-request')
+router.register(r'treasury', TreasuryViewSet, basename='treasury')
+router.register(r'commissions', CommissionViewSet, basename='commission')
 
 urlpatterns = [
     path('', include(router.urls)),

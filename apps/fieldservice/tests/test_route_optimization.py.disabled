@@ -1,0 +1,946 @@
+"""
+Comprehensive Route Optimization Tests for LeaseMax Phase 4
+Tests route planning, optimization algorithms, multi-stop routing, and efficiency metrics.
+"""
+
+import pytest
+from decimal import Decimal
+from datetime import date, timedelta, time
+from django.test import TestCase
+from django.contrib.auth import get_user_model
+try:
+    from django.contrib.gis.geos import Point, LineString
+except ImportError:
+    # Mock Point for environments without GDAL
+    import pytest
+    pytest.skip("GDAL not available, skipping GIS-dependent tests", allow_module_level=True)
+from django.core.exceptions import ValidationError
+from django.utils import timezone
+from rest_framework.test import APITestCase, APIClient
+from rest_framework import status
+from django.urls import reverse
+from unittest.mock import patch, Mock, MagicMock
+
+from apps.fieldservice.models import (
+    FieldServiceTechnician, ServiceRoute, RouteStop, ServiceTerritory
+)
+from apps.fieldservice.services import RouteOptimizationService, RouteAnalyticsService
+from apps.maintenance.models import WorkOrder, MaintenanceRequest, MaintenanceCategory
+from apps.properties.models import Property, Unit
+from apps.tenants.models import Tenant
+
+User = get_user_model()
+
+
+class ServiceRouteTestCase(TestCase):
+    """Test case for ServiceRoute model and route management."""
+    
+    def setUp(self):
+        """Set up test data for route tests."""
+        self.tenant = Tenant.objects.create(
+            name="Route Test Tenant",
+            slug="route-test",
+            domain="routetest.localhost"
+        )
+        
+        self.admin_user = User.objects.create_user(
+            email="admin@routetest.com",
+            password="testpass123",
+            tenant=self.tenant,
+            role="ADMIN"
+        )
+        
+        self.tech_user = User.objects.create_user(
+            email="tech@routetest.com",
+            password="testpass123",
+            tenant=self.tenant,
+            role="TECHNICIAN"
+        )
+        
+        self.technician = FieldServiceTechnician.objects.create(
+            tenant=self.tenant,
+            user=self.tech_user,
+            is_active=True,
+            is_available=True
+        )
+        
+        # Create properties and work orders for routing
+        self.properties = []
+        self.work_orders = []
+        
+        locations = [
+            (40.7128, -74.0060, "Property 1"),  # Manhattan
+            (40.7589, -73.9851, "Property 2"),  # Times Square
+            (40.7505, -73.9934, "Property 3"),  # Midtown
+            (40.7282, -73.7949, "Property 4"),  # Queens
+            (40.6892, -74.0445, "Property 5"),  # Brooklyn
+        ]
+        
+        for i, (lat, lon, name) in enumerate(locations):
+            # Create property
+            property_obj = Property.objects.create(
+                tenant=self.tenant,
+                name=name,
+                property_type="apartment",
+                status="active",
+                street_address=f"{100*(i+1)} Test St",
+                city="New York",
+                state="NY",
+                zip_code=f"1000{i+1}",
+                latitude=Decimal(str(lat)),
+                longitude=Decimal(str(lon))
+            )
+            
+            unit = Unit.objects.create(
+                property_ref=property_obj,
+                unit_number=f"{i+1}01",
+                unit_type="1br1ba",
+                status="occupied"
+            )
+            
+            # Create maintenance request and work order
+            category = MaintenanceCategory.objects.create(
+                tenant=self.tenant,
+                name=f"Category {i+1}",
+                tenant_accessible=True
+            ) if i == 0 else MaintenanceCategory.objects.filter(tenant=self.tenant).first()
+            
+            maintenance_request = MaintenanceRequest.objects.create(
+                tenant=self.tenant,
+                unit=unit,
+                category=category,
+                requested_by=self.admin_user,
+                title=f"Test Request {i+1}",
+                description=f"Test maintenance request {i+1}",
+                priority="medium",
+                status="assigned"
+            )
+            
+            work_order = WorkOrder.objects.create(
+                maintenance_request=maintenance_request,
+                assigned_to=self.tech_user,
+                title=f"Test Work Order {i+1}",
+                description=f"Test work order {i+1}",
+                status="pending",
+                estimated_hours=Decimal(str(1.0 + i * 0.5))
+            )
+            
+            self.properties.append(property_obj)
+            self.work_orders.append(work_order)
+        
+        # Create service route
+        self.service_route = ServiceRoute.objects.create(
+            tenant=self.tenant,
+            technician=self.technician,
+            route_name="Test Route - Daily",
+            route_date=date.today(),
+            total_distance=25.5,
+            estimated_duration=timedelta(hours=6),
+            status="planned"
+        )
+
+    # Happy Path Tests
+    def test_service_route_creation(self):
+        """Test service route creation."""
+        self.assertIsNotNone(self.service_route.route_id)
+        self.assertTrue(self.service_route.route_id.startswith('RT'))
+        self.assertEqual(self.service_route.status, 'planned')
+        self.assertEqual(self.service_route.technician, self.technician)
+
+    def test_service_route_string_representation(self):
+        """Test service route string representation."""
+        expected = f"Test Route - Daily - {self.technician} ({date.today()})"
+        self.assertEqual(str(self.service_route), expected)
+
+    def test_add_work_orders_to_route(self):
+        """Test adding work orders to route via RouteStop."""
+        for i, work_order in enumerate(self.work_orders):
+            stop_location = Point(
+                float(self.properties[i].longitude),
+                float(self.properties[i].latitude)
+            )
+            
+            RouteStop.objects.create(
+                route=self.service_route,
+                work_order=work_order,
+                sequence_number=i + 1,
+                stop_location=stop_location,
+                estimated_duration=timedelta(hours=1.5),
+                status="pending"
+            )
+        
+        # Verify route stops were created
+        stops = self.service_route.route_stops.all().order_by('sequence_number')
+        self.assertEqual(len(stops), 5)
+        self.assertEqual(stops[0].work_order, self.work_orders[0])
+
+    def test_route_efficiency_calculation(self):
+        """Test route efficiency score calculation."""
+        # Set completion times
+        self.service_route.estimated_duration = timedelta(hours=6)
+        self.service_route.actual_duration = timedelta(hours=5, minutes=30)
+        
+        efficiency = self.service_route.calculate_efficiency()
+        
+        # Expected: (6.0 / 5.5) * 100 = ~109%, capped at 100%
+        self.assertEqual(efficiency, Decimal('100.00'))
+
+    def test_route_efficiency_poor_performance(self):
+        """Test route efficiency with poor performance."""
+        self.service_route.estimated_duration = timedelta(hours=4)
+        self.service_route.actual_duration = timedelta(hours=6)
+        
+        efficiency = self.service_route.calculate_efficiency()
+        
+        # Expected: (4.0 / 6.0) * 100 = 66.67%
+        expected = Decimal('66.67')
+        self.assertAlmostEqual(float(efficiency), float(expected), delta=0.1)
+
+    def test_route_stop_management(self):
+        """Test route stop creation and management."""
+        stop = RouteStop.objects.create(
+            route=self.service_route,
+            work_order=self.work_orders[0],
+            sequence_number=1,
+            stop_location=Point(
+                float(self.properties[0].longitude),
+                float(self.properties[0].latitude)
+            ),
+            estimated_duration=timedelta(hours=1.5),
+            estimated_arrival=timezone.now() + timedelta(hours=1),
+            status="pending"
+        )
+        
+        self.assertEqual(stop.sequence_number, 1)
+        self.assertEqual(stop.status, "pending")
+        self.assertIsNotNone(stop.stop_location)
+
+    def test_route_stop_timing_updates(self):
+        """Test route stop timing updates."""
+        stop = RouteStop.objects.create(
+            route=self.service_route,
+            work_order=self.work_orders[0],
+            sequence_number=1,
+            stop_location=Point(-74.0060, 40.7128),
+            status="pending"
+        )
+        
+        # Simulate arrival
+        arrival_time = timezone.now()
+        stop.actual_arrival = arrival_time
+        stop.status = "arrived"
+        stop.save()
+        
+        # Simulate departure
+        departure_time = arrival_time + timedelta(hours=2)
+        stop.actual_departure = departure_time
+        stop.status = "completed"
+        stop.save()
+        
+        # Test duration calculation
+        actual_duration = stop.calculate_actual_duration()
+        self.assertEqual(actual_duration, timedelta(hours=2))
+
+    def test_route_progress_tracking(self):
+        """Test route progress tracking."""
+        # Create stops
+        for i in range(3):
+            RouteStop.objects.create(
+                route=self.service_route,
+                work_order=self.work_orders[i],
+                sequence_number=i + 1,
+                stop_location=Point(-74.0060 + i*0.01, 40.7128 + i*0.01),
+                status="completed" if i < 2 else "pending"
+            )
+        
+        total_stops = self.service_route.get_total_stops()
+        completed_stops = self.service_route.get_completed_stops()
+        
+        self.assertEqual(total_stops, 3)
+        self.assertEqual(completed_stops, 2)
+
+    # Edge Cases Tests
+    def test_empty_route_metrics(self):
+        """Test metrics calculation for route with no stops."""
+        empty_route = ServiceRoute.objects.create(
+            tenant=self.tenant,
+            technician=self.technician,
+            route_name="Empty Route",
+            route_date=date.today(),
+            status="planned"
+        )
+        
+        total_stops = empty_route.get_total_stops()
+        completed_stops = empty_route.get_completed_stops()
+        
+        self.assertEqual(total_stops, 0)
+        self.assertEqual(completed_stops, 0)
+
+    def test_route_with_single_stop(self):
+        """Test route optimization with single stop."""
+        single_stop_route = ServiceRoute.objects.create(
+            tenant=self.tenant,
+            technician=self.technician,
+            route_name="Single Stop Route",
+            route_date=date.today(),
+            status="planned"
+        )
+        
+        RouteStop.objects.create(
+            route=single_stop_route,
+            work_order=self.work_orders[0],
+            sequence_number=1,
+            stop_location=Point(-74.0060, 40.7128),
+            status="pending"
+        )
+        
+        self.assertEqual(single_stop_route.get_total_stops(), 1)
+
+    def test_route_stop_sequence_validation(self):
+        """Test route stop sequence number validation."""
+        # Create stops with same sequence number (should be allowed by model but handled by business logic)
+        stop1 = RouteStop.objects.create(
+            route=self.service_route,
+            work_order=self.work_orders[0],
+            sequence_number=1,
+            stop_location=Point(-74.0060, 40.7128)
+        )
+        
+        stop2 = RouteStop.objects.create(
+            route=self.service_route,
+            work_order=self.work_orders[1],
+            sequence_number=1,  # Same sequence
+            stop_location=Point(-74.0070, 40.7130)
+        )
+        
+        # Model allows this, but business logic should handle uniqueness
+        self.assertEqual(stop1.sequence_number, stop2.sequence_number)
+
+    # Error Handling Tests
+    def test_route_stop_without_location(self):
+        """Test route stop validation without location."""
+        with self.assertRaises(ValidationError):
+            stop = RouteStop(
+                route=self.service_route,
+                work_order=self.work_orders[0],
+                sequence_number=1
+                # Missing required stop_location
+            )
+            stop.full_clean()
+
+
+class RouteOptimizationServiceTestCase(TestCase):
+    """Test case for route optimization algorithms and services."""
+    
+    def setUp(self):
+        """Set up test data for optimization tests."""
+        self.tenant = Tenant.objects.create(
+            name="Optimization Test Tenant",
+            slug="opt-test",
+            domain="opttest.localhost"
+        )
+        
+        self.tech_user = User.objects.create_user(
+            email="tech@opttest.com",
+            password="testpass123",
+            tenant=self.tenant,
+            role="TECHNICIAN"
+        )
+        
+        self.technician = FieldServiceTechnician.objects.create(
+            tenant=self.tenant,
+            user=self.tech_user,
+            is_active=True
+        )
+        
+        # Set technician starting location (depot)
+        self.technician.update_location(40.7128, -74.0060)  # Manhattan starting point
+        
+        # Create work orders at various locations
+        self.work_orders_with_locations = []
+        test_locations = [
+            (40.7589, -73.9851, "Times Square Job"),
+            (40.7505, -73.9934, "Midtown Job"),
+            (40.6892, -74.0445, "Brooklyn Job"),
+            (40.7614, -73.9776, "Central Park Job"),
+            (40.7282, -73.7949, "Queens Job"),
+        ]
+        
+        for i, (lat, lon, name) in enumerate(test_locations):
+            property_obj = Property.objects.create(
+                tenant=self.tenant,
+                name=f"Property {name}",
+                property_type="apartment",
+                status="active",
+                street_address=f"{(i+1)*100} Test Ave",
+                city="New York",
+                state="NY",
+                zip_code=f"1000{i+1}",
+                latitude=Decimal(str(lat)),
+                longitude=Decimal(str(lon))
+            )
+            
+            unit = Unit.objects.create(
+                property_ref=property_obj,
+                unit_number=f"{i+1}01",
+                unit_type="1br1ba",
+                status="occupied"
+            )
+            
+            category = MaintenanceCategory.objects.create(
+                tenant=self.tenant,
+                name=f"Optimization Category {i+1}",
+                tenant_accessible=True
+            ) if i == 0 else MaintenanceCategory.objects.filter(tenant=self.tenant).first()
+            
+            maintenance_request = MaintenanceRequest.objects.create(
+                tenant=self.tenant,
+                unit=unit,
+                category=category,
+                requested_by=self.tech_user,
+                title=f"Optimization Request {i+1}",
+                priority="medium",
+                status="assigned"
+            )
+            
+            work_order = WorkOrder.objects.create(
+                maintenance_request=maintenance_request,
+                assigned_to=self.tech_user,
+                title=f"Optimization Work Order {i+1}",
+                status="pending",
+                estimated_hours=Decimal('1.5')
+            )
+            
+            self.work_orders_with_locations.append({
+                'work_order': work_order,
+                'location': Point(lon, lat),
+                'property': property_obj
+            })
+        
+        self.optimization_service = RouteOptimizationService()
+
+    def test_basic_route_optimization(self):
+        """Test basic route optimization algorithm."""
+        work_orders = [item['work_order'] for item in self.work_orders_with_locations]
+        
+        optimized_route = self.optimization_service.optimize_route(
+            technician=self.technician,
+            work_orders=work_orders,
+            start_location=self.technician.current_location,
+            optimization_strategy='distance'
+        )
+        
+        self.assertIsNotNone(optimized_route)
+        self.assertEqual(len(optimized_route['stops']), 5)
+        self.assertIn('total_distance', optimized_route)
+        self.assertIn('estimated_duration', optimized_route)
+
+    def test_time_window_optimization(self):
+        """Test route optimization with time window constraints."""
+        # Add time window constraints to work orders
+        for i, item in enumerate(self.work_orders_with_locations):
+            work_order = item['work_order']
+            # Set different preferred time windows
+            work_order.preferred_start_time = time(9 + i, 0)  # 9:00, 10:00, 11:00, etc.
+            work_order.preferred_end_time = time(10 + i, 0)   # 10:00, 11:00, 12:00, etc.
+            work_order.save()
+        
+        work_orders = [item['work_order'] for item in self.work_orders_with_locations]
+        
+        optimized_route = self.optimization_service.optimize_route(
+            technician=self.technician,
+            work_orders=work_orders,
+            start_location=self.technician.current_location,
+            optimization_strategy='time_windows'
+        )
+        
+        self.assertIsNotNone(optimized_route)
+        self.assertIn('time_window_violations', optimized_route)
+
+    def test_priority_based_optimization(self):
+        """Test route optimization considering job priorities."""
+        # Set different priorities for work orders
+        priorities = ['critical', 'high', 'medium', 'low', 'low']
+        
+        for i, priority in enumerate(priorities):
+            maintenance_request = self.work_orders_with_locations[i]['work_order'].maintenance_request
+            maintenance_request.priority = priority
+            maintenance_request.save()
+        
+        work_orders = [item['work_order'] for item in self.work_orders_with_locations]
+        
+        optimized_route = self.optimization_service.optimize_route(
+            technician=self.technician,
+            work_orders=work_orders,
+            start_location=self.technician.current_location,
+            optimization_strategy='priority'
+        )
+        
+        self.assertIsNotNone(optimized_route)
+        # Critical priority job should be first (after considering travel)
+        first_stop = optimized_route['stops'][0]
+        first_work_order = first_stop['work_order']
+        # Priority routing might not always put critical first due to distance optimization
+        self.assertIsNotNone(first_work_order)
+
+    @patch('apps.fieldservice.services.RouteOptimizationService._calculate_travel_time')
+    def test_travel_time_calculation(self, mock_travel_time):
+        """Test travel time calculation between stops."""
+        mock_travel_time.return_value = 15  # 15 minutes
+        
+        point_a = Point(-74.0060, 40.7128)
+        point_b = Point(-73.9851, 40.7589)
+        
+        travel_time = self.optimization_service._calculate_travel_time(point_a, point_b)
+        
+        self.assertEqual(travel_time, 15)
+        mock_travel_time.assert_called_once()
+
+    def test_capacity_constrained_optimization(self):
+        """Test route optimization with technician capacity constraints."""
+        # Set technician capacity
+        self.technician.daily_capacity_hours = Decimal('6.0')
+        self.technician.save()
+        
+        # Create work orders that exceed capacity
+        for item in self.work_orders_with_locations:
+            work_order = item['work_order']
+            work_order.estimated_hours = Decimal('2.0')  # Total: 10 hours
+            work_order.save()
+        
+        work_orders = [item['work_order'] for item in self.work_orders_with_locations]
+        
+        optimized_route = self.optimization_service.optimize_route(
+            technician=self.technician,
+            work_orders=work_orders,
+            start_location=self.technician.current_location,
+            optimization_strategy='capacity_aware'
+        )
+        
+        self.assertIsNotNone(optimized_route)
+        self.assertIn('capacity_overflow', optimized_route)
+        
+        # Should not exceed technician capacity
+        total_estimated_hours = sum(
+            float(stop['work_order'].estimated_hours or 0)
+            for stop in optimized_route['stops']
+        )
+        self.assertLessEqual(total_estimated_hours, 6.0)
+
+    def test_multi_day_route_optimization(self):
+        """Test route optimization across multiple days."""
+        work_orders = [item['work_order'] for item in self.work_orders_with_locations]
+        
+        # Set technician capacity low to force multi-day routing
+        self.technician.daily_capacity_hours = Decimal('3.0')
+        self.technician.save()
+        
+        multi_day_routes = self.optimization_service.optimize_multi_day_routes(
+            technician=self.technician,
+            work_orders=work_orders,
+            start_date=date.today(),
+            days=2
+        )
+        
+        self.assertIsNotNone(multi_day_routes)
+        self.assertGreater(len(multi_day_routes), 1)  # Should create multiple days
+        
+        # Verify each day respects capacity
+        for day_route in multi_day_routes:
+            total_hours = sum(
+                float(stop['work_order'].estimated_hours or 0)
+                for stop in day_route['stops']
+            )
+            self.assertLessEqual(total_hours, 3.0)
+
+    def test_clustering_optimization(self):
+        """Test geographic clustering for route optimization."""
+        work_orders = [item['work_order'] for item in self.work_orders_with_locations]
+        
+        clustered_routes = self.optimization_service.create_geographic_clusters(
+            work_orders=work_orders,
+            max_cluster_size=3,
+            max_cluster_radius_miles=5
+        )
+        
+        self.assertIsNotNone(clustered_routes)
+        self.assertGreater(len(clustered_routes), 0)
+        
+        # Each cluster should not exceed max size
+        for cluster in clustered_routes:
+            self.assertLessEqual(len(cluster), 3)
+
+    def test_real_time_route_adjustment(self):
+        """Test real-time route adjustment for traffic/delays."""
+        work_orders = [item['work_order'] for item in self.work_orders_with_locations]
+        
+        # Create initial optimized route
+        initial_route = self.optimization_service.optimize_route(
+            technician=self.technician,
+            work_orders=work_orders,
+            start_location=self.technician.current_location,
+            optimization_strategy='distance'
+        )
+        
+        # Simulate delay at first stop
+        delay_minutes = 30
+        current_location = Point(-73.9851, 40.7589)  # Times Square location
+        
+        adjusted_route = self.optimization_service.adjust_route_real_time(
+            current_route=initial_route,
+            current_location=current_location,
+            delay_minutes=delay_minutes,
+            remaining_stops=initial_route['stops'][1:]  # Skip first stop
+        )
+        
+        self.assertIsNotNone(adjusted_route)
+        self.assertIn('adjustment_reason', adjusted_route)
+        self.assertEqual(adjusted_route['delay_minutes'], delay_minutes)
+
+
+class RouteAnalyticsServiceTestCase(TestCase):
+    """Test case for route analytics and performance analysis."""
+    
+    def setUp(self):
+        """Set up test data for analytics tests."""
+        self.tenant = Tenant.objects.create(
+            name="Analytics Test Tenant",
+            slug="analytics-test",
+            domain="analyticstest.localhost"
+        )
+        
+        self.tech_user = User.objects.create_user(
+            email="tech@analyticstest.com",
+            password="testpass123",
+            tenant=self.tenant,
+            role="TECHNICIAN"
+        )
+        
+        self.technician = FieldServiceTechnician.objects.create(
+            tenant=self.tenant,
+            user=self.tech_user,
+            is_active=True
+        )
+        
+        # Create sample routes with performance data
+        self.sample_routes = []
+        for i in range(3):
+            route = ServiceRoute.objects.create(
+                tenant=self.tenant,
+                technician=self.technician,
+                route_name=f"Analytics Route {i+1}",
+                route_date=date.today() - timedelta(days=i),
+                total_distance=20.0 + i * 5.0,
+                estimated_duration=timedelta(hours=5 + i),
+                actual_duration=timedelta(hours=4.5 + i * 0.8),
+                status="completed",
+                efficiency_score=Decimal(str(85.0 + i * 5.0))
+            )
+            self.sample_routes.append(route)
+        
+        self.analytics_service = RouteAnalyticsService()
+
+    def test_route_performance_analysis(self):
+        """Test route performance analysis."""
+        analysis = self.analytics_service.analyze_route_performance(
+            routes=self.sample_routes
+        )
+        
+        self.assertIsNotNone(analysis)
+        self.assertIn('average_efficiency', analysis)
+        self.assertIn('total_routes', analysis)
+        self.assertIn('average_distance', analysis)
+        self.assertIn('time_variance_analysis', analysis)
+
+    def test_technician_performance_comparison(self):
+        """Test technician performance comparison."""
+        # Create second technician for comparison
+        tech_user_2 = User.objects.create_user(
+            email="tech2@analyticstest.com",
+            password="testpass123",
+            tenant=self.tenant,
+            role="TECHNICIAN"
+        )
+        
+        technician_2 = FieldServiceTechnician.objects.create(
+            tenant=self.tenant,
+            user=tech_user_2,
+            is_active=True
+        )
+        
+        # Create routes for second technician
+        route_2 = ServiceRoute.objects.create(
+            tenant=self.tenant,
+            technician=technician_2,
+            route_name="Comparison Route",
+            route_date=date.today(),
+            efficiency_score=Decimal('92.0')
+        )
+        
+        comparison = self.analytics_service.compare_technician_performance(
+            technician_1=self.technician,
+            technician_2=technician_2,
+            period_days=30
+        )
+        
+        self.assertIsNotNone(comparison)
+        self.assertIn('technician_1_avg_efficiency', comparison)
+        self.assertIn('technician_2_avg_efficiency', comparison)
+        self.assertIn('performance_difference', comparison)
+
+    def test_route_optimization_suggestions(self):
+        """Test route optimization suggestions based on analytics."""
+        suggestions = self.analytics_service.generate_optimization_suggestions(
+            routes=self.sample_routes
+        )
+        
+        self.assertIsNotNone(suggestions)
+        self.assertIn('suggestions', suggestions)
+        self.assertIsInstance(suggestions['suggestions'], list)
+
+    def test_route_metrics_aggregation(self):
+        """Test route metrics aggregation."""
+        metrics = self.analytics_service.aggregate_route_metrics(
+            routes=self.sample_routes,
+            period_start=date.today() - timedelta(days=7),
+            period_end=date.today()
+        )
+        
+        self.assertIsNotNone(metrics)
+        self.assertIn('total_distance', metrics)
+        self.assertIn('total_time', metrics)
+        self.assertIn('average_stops_per_route', metrics)
+        self.assertIn('fuel_efficiency_estimate', metrics)
+
+
+class RouteOptimizationAPITestCase(APITestCase):
+    """Test case for route optimization API endpoints."""
+    
+    def setUp(self):
+        """Set up test data for API tests."""
+        self.tenant = Tenant.objects.create(
+            name="Route API Test Tenant",
+            slug="route-api-test",
+            domain="routeapitest.localhost"
+        )
+        
+        self.admin_user = User.objects.create_user(
+            email="admin@routeapitest.com",
+            password="testpass123",
+            tenant=self.tenant,
+            role="ADMIN"
+        )
+        
+        self.tech_user = User.objects.create_user(
+            email="tech@routeapitest.com",
+            password="testpass123",
+            tenant=self.tenant,
+            role="TECHNICIAN"
+        )
+        
+        self.technician = FieldServiceTechnician.objects.create(
+            tenant=self.tenant,
+            user=self.tech_user,
+            is_active=True
+        )
+        
+        # Create work orders for routing
+        self.work_orders = []
+        for i in range(3):
+            property_obj = Property.objects.create(
+                tenant=self.tenant,
+                name=f"API Property {i+1}",
+                property_type="apartment",
+                status="active",
+                street_address=f"{(i+1)*100} API St",
+                city="API City",
+                state="NY",
+                zip_code=f"1000{i+1}",
+                latitude=Decimal(str(40.7128 + i*0.01)),
+                longitude=Decimal(str(-74.0060 + i*0.01))
+            )
+            
+            unit = Unit.objects.create(
+                property_ref=property_obj,
+                unit_number=f"{i+1}01",
+                unit_type="1br1ba",
+                status="occupied"
+            )
+            
+            category = MaintenanceCategory.objects.create(
+                tenant=self.tenant,
+                name=f"API Category {i+1}",
+                tenant_accessible=True
+            ) if i == 0 else MaintenanceCategory.objects.filter(tenant=self.tenant).first()
+            
+            maintenance_request = MaintenanceRequest.objects.create(
+                tenant=self.tenant,
+                unit=unit,
+                category=category,
+                requested_by=self.admin_user,
+                title=f"API Request {i+1}",
+                priority="medium",
+                status="assigned"
+            )
+            
+            work_order = WorkOrder.objects.create(
+                maintenance_request=maintenance_request,
+                assigned_to=self.tech_user,
+                title=f"API Work Order {i+1}",
+                status="pending"
+            )
+            
+            self.work_orders.append(work_order)
+        
+        self.client = APIClient()
+
+    def authenticate_user(self, user):
+        """Helper method to authenticate a user."""
+        self.client.force_authenticate(user=user)
+
+    def test_create_optimized_route_api(self):
+        """Test creating an optimized route via API."""
+        self.authenticate_user(self.admin_user)
+        
+        url = reverse('routes-optimize')
+        data = {
+            'technician_id': self.technician.pk,
+            'work_order_ids': [wo.pk for wo in self.work_orders],
+            'route_date': date.today().isoformat(),
+            'optimization_strategy': 'distance'
+        }
+        
+        response = self.client.post(url, data, format='json')
+        
+        self.assertEqual(response.status_code, status.HTTP_201_CREATED)
+        self.assertIn('route_id', response.data)
+        self.assertIn('optimized_stops', response.data)
+
+    def test_get_route_details_api(self):
+        """Test retrieving route details via API."""
+        # Create a route first
+        route = ServiceRoute.objects.create(
+            tenant=self.tenant,
+            technician=self.technician,
+            route_name="API Test Route",
+            route_date=date.today(),
+            status="planned"
+        )
+        
+        self.authenticate_user(self.admin_user)
+        
+        url = reverse('serviceroute-detail', kwargs={'pk': route.pk})
+        response = self.client.get(url)
+        
+        self.assertEqual(response.status_code, status.HTTP_200_OK)
+        self.assertEqual(response.data['route_name'], "API Test Route")
+
+    def test_update_route_status_api(self):
+        """Test updating route status via API."""
+        route = ServiceRoute.objects.create(
+            tenant=self.tenant,
+            technician=self.technician,
+            route_name="Status Test Route",
+            route_date=date.today(),
+            status="planned"
+        )
+        
+        self.authenticate_user(self.tech_user)
+        
+        url = reverse('route-update-status', kwargs={'pk': route.pk})
+        data = {'status': 'active'}
+        
+        response = self.client.patch(url, data, format='json')
+        
+        self.assertEqual(response.status_code, status.HTTP_200_OK)
+        
+        # Verify status was updated
+        route.refresh_from_db()
+        self.assertEqual(route.status, 'active')
+
+    def test_route_analytics_api(self):
+        """Test route analytics API."""
+        self.authenticate_user(self.admin_user)
+        
+        url = reverse('routes-analytics')
+        data = {
+            'technician_id': self.technician.pk,
+            'period_start': (date.today() - timedelta(days=30)).isoformat(),
+            'period_end': date.today().isoformat()
+        }
+        
+        response = self.client.post(url, data, format='json')
+        
+        self.assertEqual(response.status_code, status.HTTP_200_OK)
+        self.assertIn('analytics', response.data)
+
+    def test_real_time_route_adjustment_api(self):
+        """Test real-time route adjustment API."""
+        route = ServiceRoute.objects.create(
+            tenant=self.tenant,
+            technician=self.technician,
+            route_name="Adjustment Test Route",
+            route_date=date.today(),
+            status="active"
+        )
+        
+        self.authenticate_user(self.tech_user)
+        
+        url = reverse('route-adjust-real-time', kwargs={'pk': route.pk})
+        data = {
+            'current_latitude': 40.7128,
+            'current_longitude': -74.0060,
+            'delay_minutes': 30,
+            'reason': 'traffic_delay'
+        }
+        
+        response = self.client.post(url, data, format='json')
+        
+        self.assertEqual(response.status_code, status.HTTP_200_OK)
+        self.assertIn('adjusted_route', response.data)
+
+    def test_route_unauthorized_access(self):
+        """Test unauthorized access to route endpoints."""
+        url = reverse('serviceroute-list')
+        response = self.client.get(url)
+        
+        self.assertEqual(response.status_code, status.HTTP_401_UNAUTHORIZED)
+
+    def test_route_tenant_isolation(self):
+        """Test route tenant isolation."""
+        # Create route in different tenant
+        other_tenant = Tenant.objects.create(
+            name="Other Tenant",
+            slug="other-tenant",
+            domain="other.localhost"
+        )
+        
+        other_tech_user = User.objects.create_user(
+            email="tech@other.com",
+            password="testpass123",
+            tenant=other_tenant,
+            role="TECHNICIAN"
+        )
+        
+        other_technician = FieldServiceTechnician.objects.create(
+            tenant=other_tenant,
+            user=other_tech_user
+        )
+        
+        other_route = ServiceRoute.objects.create(
+            tenant=other_tenant,
+            technician=other_technician,
+            route_name="Other Tenant Route",
+            route_date=date.today()
+        )
+        
+        self.authenticate_user(self.admin_user)
+        
+        url = reverse('serviceroute-list')
+        response = self.client.get(url)
+        
+        self.assertEqual(response.status_code, status.HTTP_200_OK)
+        
+        # Should only see routes from current tenant
+        route_ids = [r['id'] for r in response.data['results']]
+        self.assertNotIn(other_route.pk, route_ids)

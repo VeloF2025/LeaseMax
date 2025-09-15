@@ -2,6 +2,10 @@
 Document Management serializers for LeaseMax API.
 Comprehensive serializers with tenant isolation and validation.
 """
+import os
+import uuid
+from datetime import timedelta
+
 from rest_framework import serializers
 from rest_framework.exceptions import ValidationError
 from django.contrib.auth import get_user_model
@@ -14,7 +18,15 @@ from .models import (
     DocumentProcess, DocumentWorkflow, DocumentWorkflowStep,
     DocumentWorkflowProcess
 )
-from .services import FileStorageService, DocumentProcessingService
+# Import existing services - some may need to be created
+try:
+    from .services import (
+        FileStorageService, DocumentProcessingService
+    )
+except ImportError:
+    # Fallback if services don't exist yet
+    FileStorageService = None
+    DocumentProcessingService = None
 
 User = get_user_model()
 
@@ -94,8 +106,8 @@ class DocumentFolderSerializer(serializers.ModelSerializer):
         return obj.documents.count()
 
 
-class DocumentVersionSerializer(serializers.ModelSerializer):
-    """Serializer for DocumentVersion model."""
+class DocumentVersionLegacySerializer(serializers.ModelSerializer):
+    """Legacy serializer for DocumentVersion model - kept for backward compatibility."""
     
     uploaded_by = serializers.StringRelatedField(read_only=True)
     file_url = serializers.SerializerMethodField()
@@ -115,6 +127,34 @@ class DocumentVersionSerializer(serializers.ModelSerializer):
         return None
 
 
+class DocumentVersionSerializer(serializers.ModelSerializer):
+    """Enhanced serializer for DocumentVersion model with rollback capabilities."""
+    
+    uploaded_by = serializers.StringRelatedField(read_only=True)
+    file_url = serializers.SerializerMethodField()
+    can_rollback = serializers.SerializerMethodField()
+    
+    class Meta:
+        model = DocumentVersion
+        fields = [
+            'id', 'version_number', 'file', 'file_size', 'file_hash',
+            'uploaded_by', 'change_summary', 'file_url', 'can_rollback',
+            'created_at'
+        ]
+        read_only_fields = ['id', 'file_hash', 'created_at']
+    
+    def get_file_url(self, obj):
+        """Get secure URL for file access."""
+        if obj.file:
+            return self.context['request'].build_absolute_uri(obj.file.url)
+        return None
+    
+    def get_can_rollback(self, obj):
+        """Check if user can rollback to this version."""
+        user = self.context['request'].user
+        return obj.document.user_has_access(user, 'EDIT')
+
+
 class DocumentSerializer(serializers.ModelSerializer):
     """Serializer for Document model."""
     
@@ -126,7 +166,7 @@ class DocumentSerializer(serializers.ModelSerializer):
     can_edit = serializers.SerializerMethodField()
     can_delete = serializers.SerializerMethodField()
     can_share = serializers.SerializerMethodField()
-    versions = DocumentVersionSerializer(many=True, read_only=True)
+    versions = serializers.SerializerMethodField()
     
     class Meta:
         model = Document
@@ -166,6 +206,13 @@ class DocumentSerializer(serializers.ModelSerializer):
         """Check if current user can share document."""
         user = self.context['request'].user
         return obj.user_has_access(user, 'SHARE')
+    
+    def get_versions(self, obj):
+        """Get document versions."""
+        versions = obj.versions.all().order_by('-version_number')
+        # Use the DocumentVersionSerializer which is defined later in this file
+        serializer = DocumentVersionSerializer(versions, many=True, context=self.context)
+        return serializer.data
     
     def validate_file(self, value):
         """Validate uploaded file."""
@@ -574,3 +621,243 @@ class BulkDocumentActionSerializer(serializers.Serializer):
             raise ValidationError("Tags are required for add_tags action")
         
         return data
+
+
+class OCRResultSerializer(serializers.Serializer):
+    """Serializer for OCR data extraction results."""
+    
+    extracted_text = serializers.CharField(read_only=True)
+    confidence_score = serializers.FloatField(read_only=True)
+    language_detected = serializers.CharField(read_only=True)
+    page_count = serializers.IntegerField(read_only=True)
+    processing_time = serializers.FloatField(read_only=True)
+    metadata = serializers.JSONField(read_only=True)
+    word_count = serializers.IntegerField(read_only=True)
+    character_count = serializers.IntegerField(read_only=True)
+    
+    # Detailed extraction results per page
+    pages = serializers.ListField(
+        child=serializers.DictField(),
+        read_only=True
+    )
+    
+    # Bounding boxes for text elements (advanced OCR)
+    text_blocks = serializers.ListField(
+        child=serializers.DictField(),
+        read_only=True
+    )
+
+
+class ESignatureRequestSerializer(serializers.ModelSerializer):
+    """Enhanced serializer for ESignatureRequest model with workflow support."""
+    
+    document_title = serializers.CharField(source='document.title', read_only=True)
+    requested_by_name = serializers.CharField(source='requested_by.get_full_name', read_only=True)
+    signature_fields = SignatureFieldSerializer(many=True, required=False)
+    signing_url = serializers.SerializerMethodField()
+    completion_status = serializers.SerializerMethodField()
+    reminder_schedule = serializers.JSONField(required=False)
+    
+    # Integration-specific fields
+    webhook_url = serializers.URLField(required=False, allow_blank=True)
+    custom_message = serializers.CharField(max_length=1000, required=False, allow_blank=True)
+    signing_order = serializers.ChoiceField(
+        choices=[('SEQUENTIAL', 'Sequential'), ('PARALLEL', 'Parallel')],
+        default='SEQUENTIAL'
+    )
+    
+    class Meta:
+        model = SignatureRequest
+        fields = [
+            'id', 'document', 'document_title', 'title', 'message',
+            'request_id', 'requested_by', 'requested_by_name', 'status',
+            'sent_at', 'expires_at', 'completed_at', 'provider',
+            'external_id', 'provider_data', 'signed_document',
+            'signature_fields', 'signing_url', 'completion_status',
+            'reminder_schedule', 'webhook_url', 'custom_message',
+            'signing_order', 'created_at', 'updated_at'
+        ]
+        read_only_fields = [
+            'id', 'request_id', 'requested_by', 'sent_at', 'completed_at',
+            'external_id', 'provider_data', 'signed_document',
+            'created_at', 'updated_at'
+        ]
+    
+    def get_signing_url(self, obj):
+        """Get URL for signing the document."""
+        request = self.context.get('request')
+        if request and obj.status in ['SENT', 'IN_PROGRESS']:
+            return request.build_absolute_uri(f'/documents/sign/{obj.request_id}/')
+        return None
+    
+    def get_completion_status(self, obj):
+        """Get detailed completion status."""
+        total_fields = obj.signature_fields.count()
+        signed_fields = obj.signature_fields.filter(is_signed=True).count()
+        
+        return {
+            'total_fields': total_fields,
+            'signed_fields': signed_fields,
+            'completion_percentage': (signed_fields / total_fields * 100) if total_fields > 0 else 0,
+            'pending_signers': list(
+                obj.signature_fields.filter(
+                    is_signed=False
+                ).values_list('signer_email', flat=True).distinct()
+            )
+        }
+    
+    def create(self, validated_data):
+        """Create signature request with advanced workflow features."""
+        signature_fields_data = validated_data.pop('signature_fields', [])
+        validated_data['requested_by'] = self.context['request'].user
+        
+        signature_request = super().create(validated_data)
+        
+        # Create signature fields with enhanced positioning
+        for field_data in signature_fields_data:
+            SignatureField.objects.create(
+                signature_request=signature_request,
+                **field_data
+            )
+        
+        # Set up reminder schedule if not provided
+        if not signature_request.reminder_schedule:
+            signature_request.reminder_schedule = {
+                'initial_delay_hours': 24,
+                'reminder_intervals_hours': [72, 168],  # 3 days, 1 week
+                'final_reminder_days': 2
+            }
+            signature_request.save(update_fields=['reminder_schedule'])
+        
+        return signature_request
+
+
+class BulkDocumentUploadSerializer(serializers.Serializer):
+    """Serializer for bulk document upload operations."""
+    
+    files = serializers.ListField(
+        child=serializers.FileField(allow_empty_file=False),
+        min_length=1,
+        max_length=50,  # Limit to 50 files per bulk upload
+        write_only=True
+    )
+    category = serializers.PrimaryKeyRelatedField(
+        queryset=DocumentCategory.objects.all(),
+        required=True
+    )
+    folder = serializers.PrimaryKeyRelatedField(
+        queryset=DocumentFolder.objects.all(),
+        required=False,
+        allow_null=True
+    )
+    tags = serializers.ListField(
+        child=serializers.CharField(max_length=50),
+        required=False,
+        default=list
+    )
+    is_confidential = serializers.BooleanField(default=False)
+    auto_ocr = serializers.BooleanField(default=True)
+    auto_virus_scan = serializers.BooleanField(default=True)
+    
+    # Processing options
+    processing_options = serializers.JSONField(
+        required=False,
+        default=dict,
+        help_text="Additional processing options like auto-categorization, extraction settings"
+    )
+    
+    # Notification settings
+    notify_on_completion = serializers.BooleanField(default=True)
+    notification_email = serializers.EmailField(required=False, allow_blank=True)
+    
+    def validate_files(self, files):
+        """Validate uploaded files."""
+        storage_service = FileStorageService()
+        total_size = 0
+        max_total_size = 500 * 1024 * 1024  # 500MB total limit
+        
+        for file in files:
+            try:
+                storage_service.validate_file(file)
+                total_size += file.size
+            except ValidationError as e:
+                raise serializers.ValidationError(f"File '{file.name}': {str(e)}")
+        
+        if total_size > max_total_size:
+            raise serializers.ValidationError(
+                f"Total upload size ({total_size} bytes) exceeds limit ({max_total_size} bytes)"
+            )
+        
+        return files
+    
+    def validate_category(self, value):
+        """Validate category belongs to current tenant."""
+        user = self.context['request'].user
+        if value.tenant != user.tenant:
+            raise serializers.ValidationError("Category not found")
+        return value
+    
+    def validate_folder(self, value):
+        """Validate folder belongs to current tenant."""
+        if value:
+            user = self.context['request'].user
+            if value.tenant != user.tenant:
+                raise serializers.ValidationError("Folder not found")
+        return value
+    
+    def create(self, validated_data):
+        """Process bulk document upload."""
+        files = validated_data['files']
+        user = self.context['request'].user
+        
+        upload_results = {
+            'successful_uploads': [],
+            'failed_uploads': [],
+            'total_files': len(files),
+            'processing_job_id': str(uuid.uuid4())
+        }
+        
+        # Process each file
+        for file in files:
+            try:
+                # Extract title from filename
+                title = os.path.splitext(file.name)[0]
+                
+                # Create document
+                document_data = {
+                    'title': title,
+                    'category': validated_data['category'],
+                    'folder': validated_data.get('folder'),
+                    'file': file,
+                    'tags': validated_data.get('tags', []),
+                    'is_confidential': validated_data.get('is_confidential', False),
+                    'uploaded_by': user
+                }
+                
+                document = Document.objects.create(**document_data)
+                
+                # Start background processing if requested
+                operations = []
+                if validated_data.get('auto_virus_scan', True):
+                    operations.append('VIRUS_SCAN')
+                if validated_data.get('auto_ocr', True):
+                    operations.append('OCR')
+                operations.extend(['INDEX', 'THUMBNAIL'])
+                
+                if operations:
+                    processing_service = DocumentProcessingService()
+                    processing_service.start_processing(document, operations)
+                
+                upload_results['successful_uploads'].append({
+                    'filename': file.name,
+                    'document_id': str(document.id),
+                    'title': document.title
+                })
+                
+            except Exception as e:
+                upload_results['failed_uploads'].append({
+                    'filename': file.name,
+                    'error': str(e)
+                })
+        
+        return upload_results

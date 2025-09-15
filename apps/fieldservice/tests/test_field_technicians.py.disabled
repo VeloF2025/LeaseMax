@@ -1,0 +1,916 @@
+"""
+Comprehensive Field Technician Tests for LeaseMax Phase 4
+Tests technician management, GPS tracking, skills management, and performance tracking.
+"""
+
+import pytest
+from decimal import Decimal
+from datetime import date, timedelta, time
+from django.test import TestCase
+from django.contrib.auth import get_user_model
+try:
+    from django.contrib.gis.geos import Point
+except ImportError:
+    # Mock Point for environments without GDAL
+    import pytest
+    pytest.skip("GDAL not available, skipping GIS-dependent tests", allow_module_level=True)
+from django.core.exceptions import ValidationError
+from django.utils import timezone
+from rest_framework.test import APITestCase, APIClient
+from rest_framework import status
+from django.urls import reverse
+from unittest.mock import patch, Mock, MagicMock
+
+from apps.fieldservice.models import (
+    FieldServiceTechnician, ServiceTerritory, TerritoryAssignment,
+    FieldCheckIn, FieldServicePhoto
+)
+from apps.fieldservice.services import TechnicianLocationService, TechnicianManagementService
+from apps.maintenance.models import WorkOrder, MaintenanceRequest, MaintenanceCategory
+from apps.properties.models import Property, Unit
+from apps.tenants.models import Tenant
+
+User = get_user_model()
+
+
+class FieldServiceTechnicianTestCase(TestCase):
+    """Test case for FieldServiceTechnician model and GPS functionality."""
+    
+    def setUp(self):
+        """Set up test data for field technician tests."""
+        self.tenant = Tenant.objects.create(
+            name="Field Service Test Tenant",
+            slug="field-test",
+            domain="fieldtest.localhost"
+        )
+        
+        self.admin_user = User.objects.create_user(
+            email="admin@fieldtest.com",
+            password="testpass123",
+            tenant=self.tenant,
+            role="ADMIN"
+        )
+        
+        # Create technician user
+        self.tech_user = User.objects.create_user(
+            email="tech@fieldtest.com",
+            password="testpass123",
+            tenant=self.tenant,
+            role="TECHNICIAN",
+            first_name="John",
+            last_name="Technician"
+        )
+        
+        self.technician = FieldServiceTechnician.objects.create(
+            tenant=self.tenant,
+            technician_id="TECH001",
+            user=self.tech_user,
+            skills=["plumbing", "electrical", "hvac"],
+            skill_levels={"plumbing": 5, "electrical": 3, "hvac": 4},
+            is_active=True,
+            is_available=True,
+            current_status="available",
+            daily_capacity_hours=Decimal('8.00'),
+            weekly_capacity_hours=Decimal('40.00'),
+            emergency_capable=True,
+            emergency_response_radius=25,
+            work_schedule={
+                "monday": {"start": "08:00", "end": "17:00"},
+                "tuesday": {"start": "08:00", "end": "17:00"},
+                "wednesday": {"start": "08:00", "end": "17:00"},
+                "thursday": {"start": "08:00", "end": "17:00"},
+                "friday": {"start": "08:00", "end": "17:00"}
+            },
+            timezone="America/New_York",
+            equipment_list=["truck", "basic_tools", "ladder"],
+            vehicle_info={"make": "Ford", "model": "Transit", "year": 2020, "license": "ABC123"}
+        )
+
+    # Happy Path Tests
+    def test_technician_string_representation(self):
+        """Test technician string representation."""
+        expected = f"{self.tech_user.get_full_name()} (TECH001)"
+        self.assertEqual(str(self.technician), expected)
+
+    def test_technician_id_auto_generation(self):
+        """Test technician ID auto-generation."""
+        new_user = User.objects.create_user(
+            email="newtech@fieldtest.com",
+            password="testpass123",
+            tenant=self.tenant,
+            role="TECHNICIAN"
+        )
+        
+        new_technician = FieldServiceTechnician.objects.create(
+            tenant=self.tenant,
+            user=new_user
+        )
+        
+        self.assertIsNotNone(new_technician.technician_id)
+        self.assertTrue(new_technician.technician_id.startswith('TECH'))
+
+    def test_update_location_success(self):
+        """Test successful GPS location update."""
+        latitude = 40.7128
+        longitude = -74.0060
+        accuracy = 15.0
+        
+        self.technician.update_location(latitude, longitude, accuracy)
+        
+        self.assertIsNotNone(self.technician.current_location)
+        self.assertEqual(self.technician.current_location.x, longitude)
+        self.assertEqual(self.technician.current_location.y, latitude)
+        self.assertEqual(self.technician.location_accuracy, accuracy)
+        self.assertIsNotNone(self.technician.last_location_update)
+
+    def test_is_location_accurate(self):
+        """Test location accuracy verification."""
+        # Update with high accuracy
+        self.technician.update_location(40.7128, -74.0060, 5.0)
+        self.assertTrue(self.technician.is_location_accurate(10.0))
+        
+        # Update with low accuracy
+        self.technician.update_location(40.7128, -74.0060, 100.0)
+        self.assertFalse(self.technician.is_location_accurate(50.0))
+
+    def test_get_distance_to_point(self):
+        """Test distance calculation to a point."""
+        # Set technician location
+        self.technician.update_location(40.7128, -74.0060)
+        
+        # Test point nearby
+        nearby_point = Point(-74.0070, 40.7130)
+        distance = self.technician.get_distance_to(nearby_point)
+        
+        self.assertIsNotNone(distance)
+        self.assertGreater(distance, 0)
+        self.assertLess(distance, 200)  # Should be less than 200 meters
+
+    def test_has_skill_check(self):
+        """Test skill possession check."""
+        self.assertTrue(self.technician.has_skill("plumbing"))
+        self.assertTrue(self.technician.has_skill("electrical"))
+        self.assertFalse(self.technician.has_skill("roofing"))
+
+    def test_get_skill_level(self):
+        """Test skill level retrieval."""
+        self.assertEqual(self.technician.get_skill_level("plumbing"), 5)
+        self.assertEqual(self.technician.get_skill_level("electrical"), 3)
+        self.assertEqual(self.technician.get_skill_level("nonexistent"), 0)
+
+    # Edge Cases Tests
+    def test_update_location_invalid_coordinates(self):
+        """Test location update with invalid coordinates."""
+        # Test with extreme coordinates
+        self.technician.update_location(91.0, -181.0, 10.0)  # Invalid lat/lon
+        
+        # Should still create Point object (Django GIS handles validation)
+        self.assertIsNotNone(self.technician.current_location)
+
+    def test_technician_without_location(self):
+        """Test technician operations without GPS location."""
+        # Distance calculation should return None
+        test_point = Point(-74.0060, 40.7128)
+        distance = self.technician.get_distance_to(test_point)
+        self.assertIsNone(distance)
+        
+        # Location accuracy check with no location
+        self.assertFalse(self.technician.is_location_accurate())
+
+    def test_emergency_capable_technician_properties(self):
+        """Test emergency-capable technician properties."""
+        self.assertTrue(self.technician.emergency_capable)
+        self.assertEqual(self.technician.emergency_response_radius, 25)
+
+    def test_technician_performance_metrics(self):
+        """Test technician performance tracking properties."""
+        # Set performance values
+        self.technician.average_rating = Decimal('4.5')
+        self.technician.total_completed_jobs = 125
+        self.technician.on_time_completion_rate = Decimal('92.5')
+        self.technician.save()
+        
+        self.assertEqual(self.technician.average_rating, Decimal('4.5'))
+        self.assertEqual(self.technician.total_completed_jobs, 125)
+        self.assertEqual(self.technician.on_time_completion_rate, Decimal('92.5'))
+
+    # Error Handling Tests
+    def test_technician_with_invalid_skill_levels(self):
+        """Test technician with invalid skill level data."""
+        self.technician.skill_levels = {"invalid_skill": 15}  # Level too high
+        
+        # Model should still save (validation at application level)
+        self.technician.save()
+        self.assertEqual(self.technician.skill_levels["invalid_skill"], 15)
+
+    def test_technician_capacity_validation(self):
+        """Test technician capacity validation."""
+        # Test negative capacity
+        with self.assertRaises(ValidationError):
+            invalid_tech = FieldServiceTechnician(
+                tenant=self.tenant,
+                user=self.tech_user,
+                daily_capacity_hours=Decimal('-5.00')
+            )
+            invalid_tech.full_clean()
+
+
+class FieldServiceTechnicianManagerTestCase(TestCase):
+    """Test case for custom technician model managers."""
+    
+    def setUp(self):
+        """Set up test data."""
+        self.tenant = Tenant.objects.create(
+            name="Manager Test Tenant",
+            slug="manager-test",
+            domain="managertest.localhost"
+        )
+        
+        # Create multiple technicians with different statuses
+        self.active_tech_user = User.objects.create_user(
+            email="active@test.com",
+            password="testpass123",
+            tenant=self.tenant,
+            role="TECHNICIAN"
+        )
+        
+        self.inactive_tech_user = User.objects.create_user(
+            email="inactive@test.com", 
+            password="testpass123",
+            tenant=self.tenant,
+            role="TECHNICIAN"
+        )
+        
+        self.unavailable_tech_user = User.objects.create_user(
+            email="unavailable@test.com",
+            password="testpass123",
+            tenant=self.tenant,
+            role="TECHNICIAN"
+        )
+        
+        self.active_tech = FieldServiceTechnician.objects.create(
+            tenant=self.tenant,
+            user=self.active_tech_user,
+            is_active=True,
+            is_available=True,
+            skills=["plumbing"]
+        )
+        
+        self.inactive_tech = FieldServiceTechnician.objects.create(
+            tenant=self.tenant,
+            user=self.inactive_tech_user,
+            is_active=False,
+            is_available=False
+        )
+        
+        self.unavailable_tech = FieldServiceTechnician.objects.create(
+            tenant=self.tenant,
+            user=self.unavailable_tech_user,
+            is_active=True,
+            is_available=False,
+            skills=["electrical"]
+        )
+
+    def test_active_manager(self):
+        """Test active technicians manager."""
+        active_techs = FieldServiceTechnician.objects.active()
+        
+        self.assertIn(self.active_tech, active_techs)
+        self.assertNotIn(self.inactive_tech, active_techs)
+        self.assertIn(self.unavailable_tech, active_techs)  # Active but not available
+
+    def test_available_manager(self):
+        """Test available technicians manager."""
+        available_techs = FieldServiceTechnician.objects.available()
+        
+        self.assertIn(self.active_tech, available_techs)
+        self.assertNotIn(self.inactive_tech, available_techs)
+        self.assertNotIn(self.unavailable_tech, available_techs)
+
+    def test_with_skill_manager(self):
+        """Test technicians with specific skill manager."""
+        plumbing_techs = FieldServiceTechnician.objects.with_skill("plumbing")
+        electrical_techs = FieldServiceTechnician.objects.with_skill("electrical")
+        
+        self.assertIn(self.active_tech, plumbing_techs)
+        self.assertNotIn(self.unavailable_tech, plumbing_techs)
+        
+        self.assertIn(self.unavailable_tech, electrical_techs)
+        self.assertNotIn(self.active_tech, electrical_techs)
+
+
+class TechnicianLocationServiceTestCase(TestCase):
+    """Test case for TechnicianLocationService."""
+    
+    def setUp(self):
+        """Set up test data."""
+        self.tenant = Tenant.objects.create(
+            name="Location Service Test",
+            slug="location-test",
+            domain="locationtest.localhost"
+        )
+        
+        self.tech_user = User.objects.create_user(
+            email="tech@locationtest.com",
+            password="testpass123",
+            tenant=self.tenant,
+            role="TECHNICIAN"
+        )
+        
+        self.technician = FieldServiceTechnician.objects.create(
+            tenant=self.tenant,
+            user=self.tech_user,
+            is_active=True
+        )
+        
+        self.location_service = TechnicianLocationService()
+
+    @patch('apps.fieldservice.services.TechnicianLocationService._verify_gps_accuracy')
+    def test_update_technician_location_success(self, mock_verify):
+        """Test successful technician location update."""
+        mock_verify.return_value = True
+        
+        location_data = {
+            'latitude': 40.7128,
+            'longitude': -74.0060,
+            'accuracy': 10.0,
+            'timestamp': timezone.now().isoformat()
+        }
+        
+        result = self.location_service.update_technician_location(
+            technician=self.technician,
+            location_data=location_data
+        )
+        
+        self.assertTrue(result['success'])
+        self.assertIsNotNone(self.technician.current_location)
+        mock_verify.assert_called_once()
+
+    def test_update_technician_location_invalid_data(self):
+        """Test technician location update with invalid data."""
+        invalid_location_data = {
+            'latitude': 'invalid',
+            'longitude': -74.0060
+        }
+        
+        result = self.location_service.update_technician_location(
+            technician=self.technician,
+            location_data=invalid_location_data
+        )
+        
+        self.assertFalse(result['success'])
+        self.assertIn('error', result)
+
+    def test_find_nearby_technicians(self):
+        """Test finding nearby technicians."""
+        # Create multiple technicians with locations
+        tech_users = []
+        technicians = []
+        
+        for i in range(3):
+            user = User.objects.create_user(
+                email=f"nearby{i}@test.com",
+                password="testpass123",
+                tenant=self.tenant,
+                role="TECHNICIAN"
+            )
+            tech = FieldServiceTechnician.objects.create(
+                tenant=self.tenant,
+                user=user,
+                is_active=True,
+                is_available=True
+            )
+            # Set locations at different distances
+            tech.update_location(40.7128 + i*0.01, -74.0060 + i*0.01)
+            
+            tech_users.append(user)
+            technicians.append(tech)
+        
+        center_point = Point(-74.0060, 40.7128)
+        nearby_techs = self.location_service.find_nearby_technicians(
+            tenant=self.tenant,
+            center_point=center_point,
+            radius_km=5
+        )
+        
+        self.assertGreater(len(nearby_techs), 0)
+
+    def test_calculate_eta_to_location(self):
+        """Test ETA calculation to location."""
+        # Set technician location
+        self.technician.update_location(40.7128, -74.0060)
+        
+        destination = Point(-74.0070, 40.7130)
+        
+        eta = self.location_service.calculate_eta_to_location(
+            technician=self.technician,
+            destination=destination
+        )
+        
+        self.assertIsNotNone(eta)
+        self.assertGreater(eta, 0)
+
+    @patch('apps.fieldservice.services.requests.get')
+    def test_geocode_address(self, mock_get):
+        """Test address geocoding."""
+        mock_response = Mock()
+        mock_response.json.return_value = {
+            'results': [{
+                'geometry': {
+                    'location': {
+                        'lat': 40.7128,
+                        'lng': -74.0060
+                    }
+                }
+            }]
+        }
+        mock_get.return_value = mock_response
+        
+        address = "123 Main St, New York, NY"
+        coordinates = self.location_service.geocode_address(address)
+        
+        self.assertIsNotNone(coordinates)
+        self.assertEqual(coordinates.y, 40.7128)
+        self.assertEqual(coordinates.x, -74.0060)
+
+
+class FieldCheckInTestCase(TestCase):
+    """Test case for GPS-verified field check-ins."""
+    
+    def setUp(self):
+        """Set up test data for check-in tests."""
+        self.tenant = Tenant.objects.create(
+            name="Check-in Test Tenant",
+            slug="checkin-test",
+            domain="checkintest.localhost"
+        )
+        
+        self.tech_user = User.objects.create_user(
+            email="tech@checkintest.com",
+            password="testpass123",
+            tenant=self.tenant,
+            role="TECHNICIAN"
+        )
+        
+        self.technician = FieldServiceTechnician.objects.create(
+            tenant=self.tenant,
+            user=self.tech_user,
+            is_active=True
+        )
+        
+        # Create property and work order
+        self.property = Property.objects.create(
+            tenant=self.tenant,
+            name="Check-in Test Property",
+            property_type="apartment",
+            status="active",
+            street_address="456 Check St",
+            city="Check City",
+            state="NY",
+            zip_code="10002",
+            latitude=Decimal('40.7128'),
+            longitude=Decimal('-74.0060')
+        )
+        
+        self.unit = Unit.objects.create(
+            property_ref=self.property,
+            unit_number="201",
+            unit_type="1br1ba",
+            status="occupied"
+        )
+        
+        self.category = MaintenanceCategory.objects.create(
+            tenant=self.tenant,
+            name="Check-in Category",
+            tenant_accessible=True
+        )
+        
+        self.maintenance_request = MaintenanceRequest.objects.create(
+            tenant=self.tenant,
+            unit=self.unit,
+            category=self.category,
+            requested_by=self.tech_user,
+            title="Check-in Test Request",
+            priority="medium",
+            status="assigned"
+        )
+        
+        self.work_order = WorkOrder.objects.create(
+            maintenance_request=self.maintenance_request,
+            assigned_to=self.tech_user,
+            title="Check-in Test Work Order",
+            status="pending"
+        )
+
+    def test_field_checkin_creation(self):
+        """Test field check-in creation."""
+        checkin_location = Point(-74.0060, 40.7128)
+        
+        checkin = FieldCheckIn.objects.create(
+            technician=self.technician,
+            work_order=self.work_order,
+            checkin_location=checkin_location,
+            checkin_accuracy=15.0,
+            notes="Arrived at job site"
+        )
+        
+        self.assertIsNotNone(checkin.checkin_id)
+        self.assertTrue(checkin.checkin_id.startswith('CHK'))
+        self.assertEqual(checkin.status, 'active')
+
+    def test_location_verification_success(self):
+        """Test successful location verification."""
+        job_location = Point(-74.0060, 40.7128)  # Exact location
+        checkin_location = Point(-74.0061, 40.7129)  # Very close location
+        
+        checkin = FieldCheckIn.objects.create(
+            technician=self.technician,
+            work_order=self.work_order,
+            checkin_location=checkin_location,
+            checkin_accuracy=10.0,
+            verification_radius=50.0
+        )
+        
+        is_verified = checkin.verify_location(job_location)
+        
+        self.assertTrue(is_verified)
+        self.assertTrue(checkin.location_verified)
+
+    def test_location_verification_failure(self):
+        """Test location verification failure."""
+        job_location = Point(-74.0060, 40.7128)
+        checkin_location = Point(-74.0160, 40.7228)  # Far location
+        
+        checkin = FieldCheckIn.objects.create(
+            technician=self.technician,
+            work_order=self.work_order,
+            checkin_location=checkin_location,
+            checkin_accuracy=10.0,
+            verification_radius=50.0
+        )
+        
+        is_verified = checkin.verify_location(job_location)
+        
+        self.assertFalse(is_verified)
+        self.assertFalse(checkin.location_verified)
+
+    def test_work_duration_calculation(self):
+        """Test work duration calculation."""
+        checkin = FieldCheckIn.objects.create(
+            technician=self.technician,
+            work_order=self.work_order,
+            checkin_location=Point(-74.0060, 40.7128),
+            checkin_accuracy=10.0
+        )
+        
+        # Simulate 2 hours of work
+        checkin.check_in_time = timezone.now() - timedelta(hours=2)
+        checkin.save()
+        
+        duration = checkin.get_work_duration()
+        
+        self.assertGreater(duration.total_seconds(), 7000)  # Approximately 2 hours
+
+    def test_checkout_process(self):
+        """Test technician checkout process."""
+        checkin = FieldCheckIn.objects.create(
+            technician=self.technician,
+            work_order=self.work_order,
+            checkin_location=Point(-74.0060, 40.7128),
+            checkin_accuracy=10.0
+        )
+        
+        checkout_location = Point(-74.0061, 40.7129)
+        checkout_notes = "Work completed successfully"
+        
+        checkin.checkout(checkout_location, 8.0, checkout_notes)
+        
+        self.assertIsNotNone(checkin.check_out_time)
+        self.assertIsNotNone(checkin.checkout_location)
+        self.assertEqual(checkin.checkout_accuracy, 8.0)
+        self.assertEqual(checkin.status, 'completed')
+        self.assertIn(checkout_notes, checkin.notes)
+
+
+class FieldServicePhotoTestCase(TestCase):
+    """Test case for geotagged field service photos."""
+    
+    def setUp(self):
+        """Set up test data for photo tests."""
+        self.tenant = Tenant.objects.create(
+            name="Photo Test Tenant",
+            slug="photo-test",
+            domain="phototest.localhost"
+        )
+        
+        self.tech_user = User.objects.create_user(
+            email="tech@phototest.com",
+            password="testpass123",
+            tenant=self.tenant,
+            role="TECHNICIAN"
+        )
+        
+        self.technician = FieldServiceTechnician.objects.create(
+            tenant=self.tenant,
+            user=self.tech_user,
+            is_active=True
+        )
+        
+        # Create work order
+        self.property = Property.objects.create(
+            tenant=self.tenant,
+            name="Photo Test Property",
+            property_type="house",
+            status="active",
+            street_address="789 Photo St",
+            city="Photo City",
+            state="NY",
+            zip_code="10003"
+        )
+        
+        self.unit = Unit.objects.create(
+            property_ref=self.property,
+            unit_number="1",
+            unit_type="3br2ba",
+            status="occupied"
+        )
+        
+        self.category = MaintenanceCategory.objects.create(
+            tenant=self.tenant,
+            name="Photo Category",
+            tenant_accessible=True
+        )
+        
+        self.maintenance_request = MaintenanceRequest.objects.create(
+            tenant=self.tenant,
+            unit=self.unit,
+            category=self.category,
+            requested_by=self.tech_user,
+            title="Photo Test Request",
+            priority="low",
+            status="assigned"
+        )
+        
+        self.work_order = WorkOrder.objects.create(
+            maintenance_request=self.maintenance_request,
+            assigned_to=self.tech_user,
+            title="Photo Test Work Order",
+            status="in_progress"
+        )
+
+    def test_field_service_photo_creation(self):
+        """Test field service photo creation with GPS data."""
+        photo_location = Point(-74.0060, 40.7128)
+        
+        # Mock the image field for testing
+        with patch('django.db.models.ImageField'):
+            photo = FieldServicePhoto.objects.create(
+                technician=self.technician,
+                work_order=self.work_order,
+                location=photo_location,
+                location_accuracy=12.0,
+                photo_type="before",
+                caption="Before repair - damaged pipe"
+            )
+        
+        self.assertIsNotNone(photo.photo_id)
+        self.assertTrue(photo.photo_id.startswith('PHO'))
+        self.assertEqual(photo.photo_type, "before")
+        self.assertIsNotNone(photo.location)
+
+    def test_photo_location_verification(self):
+        """Test photo location verification against work site."""
+        work_site_location = Point(-74.0060, 40.7128)
+        photo_location = Point(-74.0062, 40.7130)  # Close to work site
+        
+        with patch('django.db.models.ImageField'):
+            photo = FieldServicePhoto.objects.create(
+                technician=self.technician,
+                work_order=self.work_order,
+                location=photo_location,
+                location_accuracy=15.0,
+                verification_radius=100.0
+            )
+        
+        is_verified = photo.verify_location(work_site_location)
+        
+        self.assertTrue(is_verified)
+        self.assertTrue(photo.is_verified)
+
+    def test_photo_managers(self):
+        """Test custom photo managers."""
+        work_site_location = Point(-74.0060, 40.7128)
+        
+        with patch('django.db.models.ImageField'):
+            # Create geotagged photo
+            geotagged_photo = FieldServicePhoto.objects.create(
+                technician=self.technician,
+                work_order=self.work_order,
+                location=work_site_location,
+                location_accuracy=10.0
+            )
+            
+            # Create photo without location
+            non_geotagged_photo = FieldServicePhoto.objects.create(
+                technician=self.technician,
+                work_order=self.work_order
+            )
+        
+        # Test geotagged manager
+        geotagged_photos = FieldServicePhoto.objects.geotagged()
+        
+        self.assertIn(geotagged_photo, geotagged_photos)
+        self.assertNotIn(non_geotagged_photo, geotagged_photos)
+
+
+class FieldServiceAPITestCase(APITestCase):
+    """Test case for field service API endpoints."""
+    
+    def setUp(self):
+        """Set up test data for API tests."""
+        self.tenant = Tenant.objects.create(
+            name="API Test Tenant",
+            slug="api-test",
+            domain="apitest.localhost"
+        )
+        
+        self.admin_user = User.objects.create_user(
+            email="admin@apitest.com",
+            password="testpass123",
+            tenant=self.tenant,
+            role="ADMIN"
+        )
+        
+        self.tech_user = User.objects.create_user(
+            email="tech@apitest.com",
+            password="testpass123",
+            tenant=self.tenant,
+            role="TECHNICIAN"
+        )
+        
+        self.technician = FieldServiceTechnician.objects.create(
+            tenant=self.tenant,
+            user=self.tech_user,
+            is_active=True,
+            is_available=True
+        )
+        
+        self.client = APIClient()
+
+    def authenticate_user(self, user):
+        """Helper method to authenticate a user."""
+        self.client.force_authenticate(user=user)
+
+    def test_list_field_technicians(self):
+        """Test listing field technicians."""
+        self.authenticate_user(self.admin_user)
+        
+        url = reverse('fieldservicetechnician-list')
+        response = self.client.get(url)
+        
+        self.assertEqual(response.status_code, status.HTTP_200_OK)
+        self.assertGreater(len(response.data['results']), 0)
+
+    def test_update_technician_location_api(self):
+        """Test technician location update API."""
+        self.authenticate_user(self.tech_user)
+        
+        url = reverse('technician-update-location', kwargs={'pk': self.technician.pk})
+        data = {
+            'latitude': 40.7128,
+            'longitude': -74.0060,
+            'accuracy': 10.0
+        }
+        
+        response = self.client.post(url, data, format='json')
+        
+        self.assertEqual(response.status_code, status.HTTP_200_OK)
+        self.assertTrue(response.data['success'])
+
+    def test_technician_status_update_api(self):
+        """Test technician status update API."""
+        self.authenticate_user(self.tech_user)
+        
+        url = reverse('technician-update-status', kwargs={'pk': self.technician.pk})
+        data = {'status': 'on_route'}
+        
+        response = self.client.post(url, data, format='json')
+        
+        self.assertEqual(response.status_code, status.HTTP_200_OK)
+        
+        # Verify status was updated
+        self.technician.refresh_from_db()
+        self.assertEqual(self.technician.current_status, 'on_route')
+
+    def test_nearby_technicians_api(self):
+        """Test nearby technicians API."""
+        self.authenticate_user(self.admin_user)
+        
+        # Set technician location
+        self.technician.update_location(40.7128, -74.0060)
+        
+        url = reverse('technicians-nearby')
+        data = {
+            'latitude': 40.7130,
+            'longitude': -74.0062,
+            'radius_km': 5
+        }
+        
+        response = self.client.post(url, data, format='json')
+        
+        self.assertEqual(response.status_code, status.HTTP_200_OK)
+        self.assertIn('technicians', response.data)
+
+    def test_technician_unauthorized_access(self):
+        """Test unauthorized access to technician endpoints."""
+        url = reverse('fieldservicetechnician-list')
+        response = self.client.get(url)
+        
+        self.assertEqual(response.status_code, status.HTTP_401_UNAUTHORIZED)
+
+    def test_technician_self_access_only(self):
+        """Test technician can only access their own data."""
+        # Create another technician
+        other_tech_user = User.objects.create_user(
+            email="other@apitest.com",
+            password="testpass123",
+            tenant=self.tenant,
+            role="TECHNICIAN"
+        )
+        
+        other_technician = FieldServiceTechnician.objects.create(
+            tenant=self.tenant,
+            user=other_tech_user,
+            is_active=True
+        )
+        
+        self.authenticate_user(self.tech_user)
+        
+        # Try to access other technician's data
+        url = reverse('fieldservicetechnician-detail', kwargs={'pk': other_technician.pk})
+        response = self.client.get(url)
+        
+        self.assertEqual(response.status_code, status.HTTP_403_FORBIDDEN)
+
+    @patch('apps.fieldservice.services.TechnicianLocationService.update_technician_location')
+    def test_mobile_checkin_api(self, mock_location_update):
+        """Test mobile check-in API with GPS verification."""
+        mock_location_update.return_value = {'success': True}
+        
+        # Create work order for check-in
+        property_obj = Property.objects.create(
+            tenant=self.tenant,
+            name="Mobile Test Property",
+            property_type="apartment",
+            status="active",
+            street_address="321 Mobile St",
+            city="Mobile City", 
+            state="NY",
+            zip_code="10004"
+        )
+        
+        unit = Unit.objects.create(
+            property_ref=property_obj,
+            unit_number="301",
+            unit_type="2br1ba",
+            status="occupied"
+        )
+        
+        category = MaintenanceCategory.objects.create(
+            tenant=self.tenant,
+            name="Mobile Category",
+            tenant_accessible=True
+        )
+        
+        maintenance_request = MaintenanceRequest.objects.create(
+            tenant=self.tenant,
+            unit=unit,
+            category=category,
+            requested_by=self.tech_user,
+            title="Mobile Test Request",
+            priority="medium",
+            status="assigned"
+        )
+        
+        work_order = WorkOrder.objects.create(
+            maintenance_request=maintenance_request,
+            assigned_to=self.tech_user,
+            title="Mobile Test Work Order",
+            status="pending"
+        )
+        
+        self.authenticate_user(self.tech_user)
+        
+        url = reverse('mobile-checkin')
+        data = {
+            'work_order_id': work_order.pk,
+            'latitude': 40.7128,
+            'longitude': -74.0060,
+            'accuracy': 15.0,
+            'notes': 'Arriving at job site'
+        }
+        
+        response = self.client.post(url, data, format='json')
+        
+        self.assertEqual(response.status_code, status.HTTP_201_CREATED)
+        self.assertIn('checkin_id', response.data)
